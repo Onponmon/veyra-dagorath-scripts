@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Dagorath-Dungeon + Gribble Farmer + Auto-Join Cube + Auto Shadow Army Progression
 // @namespace    urn:dagorath:local
-// @version      5.1.1
+// @version      5.1.4
 // @updateURL    https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-dungeon.user.js
 // @downloadURL  https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-dungeon.user.js
 // @description  Cooperative AUTO order: Shadowbridge collection > Wave mini-bosses > Solo PvP > Cube PvE > Castle > optional Shadowbridge final 7B. No waiting lock. Large Stamina Potions only; corpses first.
@@ -555,9 +555,14 @@
        used to starve the Castle and the Cube). A dungeon may start unless another one has been
        waiting longer than its own last turn. Nobody is interrupted mid-run. */
     const DM_TURNS_KEY='dagorath_dm_turns_v1';
-    function dmTurnsRead(){try{const x=JSON.parse(localStorage.getItem(DM_TURNS_KEY)||'{}');return {last:x.last||{},wait:x.wait||{}}}catch{return {last:{},wait:{}}}}
+    function dmTurnsRead(){try{const x=JSON.parse(localStorage.getItem(DM_TURNS_KEY)||'{}');return {last:x.last||{},wait:x.wait||{},idle:x.idle||{}}}catch{return {last:{},wait:{},idle:{}}}}
     function dmTurnsWrite(t){try{localStorage.setItem(DM_TURNS_KEY,JSON.stringify(t))}catch{}}
-    function dmNoteWaiting(family){const t=dmTurnsRead();if(!t.wait[family])t.wait[family]=Date.now();dmTurnsWrite(t);}
+    // v5.1.2: a dungeon that just found nothing to do (all capped / boss still locked) or that can't run
+    // for a reason unrelated to the others (game Auto Farm left on) must not hold the queue.
+    const DM_IDLE_MS=5*60000;
+    function dmNoteWaiting(family){const t=dmTurnsRead();if(Number((t.idle||{})[family]||0)>Date.now())return;if(!t.wait[family])t.wait[family]=Date.now();dmTurnsWrite(t);}
+    function dmNoteIdle(family){const t=dmTurnsRead();t.idle=t.idle||{};t.idle[family]=Date.now()+DM_IDLE_MS;delete t.wait[family];dmTurnsWrite(t);}
+    function dmNoteBusyWork(family){const t=dmTurnsRead();if(t.idle&&t.idle[family]){delete t.idle[family];dmTurnsWrite(t);}}
     function dmNoteStart(family){const t=dmTurnsRead();t.last[family]=Date.now();delete t.wait[family];dmTurnsWrite(t);}
     function dmClearWait(family){const t=dmTurnsRead();if(t.wait[family]){delete t.wait[family];dmTurnsWrite(t);}}
     // Last known open instances per type (kept by fetchDungeonIds) — a dungeon type with nothing
@@ -570,6 +575,7 @@
             if(f===family)continue;
             const w=Number(t.wait[f]||0);
             if(!w||now-w>120000)continue;                // not waiting (or a stale wait)
+            if(Number((t.idle||{})[f]||0)>now)continue;  // v5.1.2: it has nothing to do right now
             if(Number(t.last[f]||0)<mine)return f;        // it waited and had its turn longer ago
         }
         return null;
@@ -1153,6 +1159,7 @@
             maxSmall:Number.isInteger(Number(x.maxSmall))?Math.max(0,Math.min(100,Number(x.maxSmall))):0,
             useLarge:x.useLarge!==false,
             maxLarge:Number.isInteger(Number(x.maxLarge))?Math.max(0,Math.min(100,Number(x.maxLarge))):10,
+            autoResetPots:x.autoResetPots===true,   // v5.1.4: start a new Large batch when the budget is used up
             useFull:false,
             maxFull:Number.isInteger(Number(x.maxFull))?Math.max(0,Math.min(100,Number(x.maxFull))):10,
             maxHealth:Number.isInteger(Number(x.maxHealth))?Math.max(0,Math.min(100,Number(x.maxHealth))):10,
@@ -1223,6 +1230,7 @@
             maxSmall:Number.isInteger(Number(x.maxSmall))?Math.max(0,Math.min(100,Number(x.maxSmall))):0,
             useLarge:x.useLarge!==false,
             maxLarge:Number.isInteger(Number(x.maxLarge))?Math.max(0,Math.min(100,Number(x.maxLarge))):10,
+            autoResetPots:x.autoResetPots===true,   // v5.1.4: start a new Large batch when the budget is used up
             useFull:false,
             maxFull:Number.isInteger(Number(x.maxFull))?Math.max(0,Math.min(100,Number(x.maxFull))):10,
             maxHealth:Number.isInteger(Number(x.maxHealth))?Math.max(0,Math.min(100,Number(x.maxHealth))):10,
@@ -1307,7 +1315,27 @@
         if (changed) saveShadowCache(window.shadowCache);
     }
 
-    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    /* v5.1.2: browsers slow normal timers in tabs you're not looking at (down to ~1/min), so
+       dungeon runs crawled unless the window was in front. Waits and watchers now tick from a
+       Web Worker, which isn't slowed. Falls back to normal timers if a Worker can't start. */
+    const dmWT=(()=>{
+        let w=null,seq=0;const cbs=new Map();
+        try{
+            const src='const t=new Map();onmessage=e=>{const d=e.data;if(d.c==="s")t.set(d.i,setTimeout(()=>{t.delete(d.i);postMessage(d.i)},d.ms));else if(d.c==="i")t.set(d.i,setInterval(()=>postMessage(d.i),d.ms));else{clearTimeout(t.get(d.i));clearInterval(t.get(d.i));t.delete(d.i)}}';
+            w=new Worker(URL.createObjectURL(new Blob([src],{type:'text/javascript'})));
+            w.onmessage=e=>{const c=cbs.get(e.data);if(!c)return;if(!c.rep)cbs.delete(e.data);try{c.fn()}catch(err){console.error('[DG timer]',err)}};
+        }catch{w=null;}
+        return {
+            timeout(fn,ms){if(!w)return setTimeout(fn,ms);const i=++seq;cbs.set(i,{fn,rep:false});w.postMessage({c:'s',i,ms:Math.max(0,ms|0)});return 'w'+i;},
+            interval(fn,ms){if(!w)return setInterval(fn,ms);const i=++seq;cbs.set(i,{fn,rep:true});w.postMessage({c:'i',i,ms:Math.max(10,ms|0)});return 'w'+i;}
+        };
+    })();
+    const sleep = ms => new Promise(r => dmWT.timeout(r, ms));
+    /* v5.1.3: out of stamina with the Large budget used up and no corpse to level from →
+       stop retrying every few seconds (it jammed the queue). Rest 10 min, then check again;
+       stamina regen, a bigger "Large" number or "Reset pots" ends the rest straight away. */
+    const dmDry={};
+    const DM_DRY_MS=10*60000;
     const DG_TIMEOUT=12000;
     function dgAssertSameOrigin(url){
         const u=new URL(url,location.href);
@@ -4192,6 +4220,11 @@ const before=Number(mana?.cur)||0;
         if(!opt)return{ok:false,reason:'invalid-kind'};
         const used=Number(led[kind]||0);
         const combined=Number(led.small||0)+Number(led.large||0)+Number(led.full||0)+Number(led.health||0);
+        if(castleCfg.autoResetPots&&castleCfg[opt[0]]&&kind==='large'&&used>=castleCfg[opt[1]]&&castleCfg[opt[1]]>0){   // v5.1.4: auto-reset → next batch
+            castleLedgerSet(instanceId,{small:0,large:0,full:0});led=castleLedger(instanceId);
+            pfLog('Castle potions auto-reset',`#${instanceId} | Large budget used (${used}/${castleCfg[opt[1]]}) — starting a new batch of ${castleCfg[opt[1]]}`);
+            return castleUsePotion(kind,instanceId);
+        }
         if(!castleCfg[opt[0]]||used>=castleCfg[opt[1]]||combined>=100)return{ok:false,reason:'budget'};
         const invId=await pfItemId(kind+' stamina potion');
         if(!invId){castleSetStatus(`${kind} Stamina Potion unavailable`,instanceId);return{ok:false,reason:'unavailable'};}
@@ -4226,6 +4259,11 @@ const before=Number(mana?.cur)||0;
     async function castleEnsureStamina(instanceId,cost=1){
         if(!(await pfRefreshSta(true)))return false;
         if((pfSta||0)>=cost)return true;
+        {   // v5.1.3: resting after a failed recovery — unless budget was raised/reset
+            const led=castleLedger(instanceId),left=castleCfg.useLarge?(castleCfg.autoResetPots?Number(castleCfg.maxLarge||0):Math.max(0,Number(castleCfg.maxLarge||0)-Number(led.large||0))):0;
+            if(Date.now()<Number(dmDry['castle:'+instanceId]||0)&&!left)return false;
+            if(left)delete dmDry['castle:'+instanceId];
+        }
 
         // Spend all native stamina first. If stamina is exhausted, use the SAME
         // corpse-first recovery policy as Shadowbridge/Priority:
@@ -4267,7 +4305,15 @@ const before=Number(mana?.cur)||0;
             }
             if(['unverified','safety-block','shadow-priority','stamina-unreadable'].includes(r.reason))return false;
         }
-        return (pfSta||0)>=cost;
+        if((pfSta||0)>=cost)return true;
+        {   // v5.1.3
+            const led=castleLedger(instanceId);
+            dmDry['castle:'+instanceId]=Date.now()+DM_DRY_MS;
+            const why=castleCfg.useLarge?`Large budget used (${Number(led.large||0)}/${castleCfg.maxLarge})`:'Large potions off';
+            castleSetStatus(`Out of stamina — ${why}, no corpse to level from. Resting 10 min (raise Large or Reset pots to continue now)`,instanceId);
+            pfLog('Castle out of stamina',`#${instanceId} | ${why} | corpses gave nothing | next check in 10 min`);
+        }
+        return false;
     }
 
     async function castleEnsureHealth(m){
@@ -4616,7 +4662,7 @@ const before=Number(mana?.cur)||0;
             pfLog('Castle blocked by active farmer',`#${instanceId} | ${pfAutomationBusyDetail()}`);
             return false;
         }
-        if(!manual&&await dmAfBlocksAutoRun(`Castle #${instanceId}`)){castleSetStatus('Castle waiting — game Auto Farm is ON (left running)',instanceId);return false;}
+        if(!manual&&await dmAfBlocksAutoRun(`Castle #${instanceId}`)){dmClearWait('castle');castleSetStatus('Castle waiting — game Auto Farm is ON (left running)',instanceId);return false;}
         if(castleBusy)return false;
         if(!pfAcquireRunLease(`Castle max loot #${instanceId}`)){
             dmNoteWaiting('castle');
@@ -4704,6 +4750,7 @@ if(aliveNormals.length){
                     castleSetStatus(`Castle yielded — Shadowbridge #${pfShadowPreempt.instanceId} starts first`,instanceId);
                     break;
                 }
+                if(result==='stamina'&&Date.now()<Number(dmDry['castle:'+instanceId]||0)){castleRunOutcome='idle';break;}   // v5.1.3: resting — step aside, keep the clear status
                 if(result==='stamina'||result==='health'||result==='error'){
                     castleRunOutcome='blocked';
                     castleSetStatus(`Castle paused: ${result} — will retry while AUTO remains ON`,instanceId);
@@ -4756,9 +4803,10 @@ if(aliveNormals.length){
                 if(castleBusy)break;
                 const outcome=await castleRunInstance(id);
                 if(outcome==='idle')sawIdle=true;
-                else if(outcome==='activity')sawActivity=true;
+                else if(outcome==='activity'){sawActivity=true;dmNoteBusyWork('castle');}
                 else sawOther=true;
             }
+            if(sawIdle&&!sawActivity)dmNoteIdle('castle');   // v5.1.2: nothing to do → don't hold the queue
             if(sawActivity){if(castleCfg.autoAttack)pfCastleActivityAt=Date.now();castleScheduleWatcher('activity');}
             else if(sawIdle)castleScheduleWatcher('idle');
             else castleScheduleWatcher(sawOther?'other':'idle');
@@ -4841,11 +4889,12 @@ if(aliveNormals.length){
         pfLog('RUN CASTLE clicked',`#${instanceId} | ${pfAutomationBusyDetail()}`);
         castleRunInstance(instanceId,{manual:true}).then(outcome=>castleScheduleWatcher(outcome||'other'));
     };
+    window.castleSetAutoReset=function(event){event?.stopPropagation?.();castleCfg.autoResetPots=!!event.target.checked;castleSaveCfg();pfLog('Castle potions',`Auto-reset ${castleCfg.autoResetPots?'ON':'OFF'}`);};
     window.castleResetPots=function(event,instanceId){
         event?.stopPropagation?.();if(castleBusy||polyPveBusy||pfActive||pfAutoBusy){castleSetStatus('Cannot reset potion counters while combat automation is running',instanceId);return;}if(!confirm('Reset potion usage for this Castle instance? Only do this after verifying inventory and stamina.'))return;castleLedgerSet(instanceId,{small:0,large:0,full:0,health:0,blocked:false});castleSetStatus(`Potion ledger reset for #${instanceId}`,instanceId);window.scanMobs?.();
     };
 
-    setInterval(castleWatcher,CASTLE_WATCH_TICK);
+    dmWT.interval(castleWatcher,CASTLE_WATCH_TICK);   // v5.1.2: not slowed in background tabs
     // Fast refresh bootstrap below starts enabled Castle automation; interval remains fallback.
 
 
@@ -5034,6 +5083,11 @@ if(aliveNormals.length){
         if(!opt)return{ok:false,reason:'invalid-kind'};
         const used=Number(led[kind]||0);
         const combined=Number(led.small||0)+Number(led.large||0)+Number(led.full||0)+Number(led.health||0);
+        if(polyPveCfg.autoResetPots&&polyPveCfg[opt[0]]&&kind==='large'&&used>=polyPveCfg[opt[1]]&&polyPveCfg[opt[1]]>0){   // v5.1.4: auto-reset → next batch
+            polyPveLedgerSet(instanceId,{small:0,large:0,full:0});led=polyPveLedger(instanceId);
+            pfLog('Cube PvE potions auto-reset',`#${instanceId} | Large budget used (${used}/${polyPveCfg[opt[1]]}) — starting a new batch of ${polyPveCfg[opt[1]]}`);
+            return polyPveUsePotion(kind,instanceId);
+        }
         if(!polyPveCfg[opt[0]]||used>=polyPveCfg[opt[1]]||combined>=100)return{ok:false,reason:'budget'};
         const invId=await pfItemId(kind+' stamina potion');
         if(!invId){polyPveSetStatus(`${kind} Stamina Potion unavailable`,instanceId);return{ok:false,reason:'unavailable'};}
@@ -5068,6 +5122,11 @@ if(aliveNormals.length){
     async function polyPveEnsureStamina(instanceId,cost=1){
         if(!(await pfRefreshSta(true)))return false;
         if((pfSta||0)>=cost)return true;
+        {   // v5.1.3: resting after a failed recovery — unless budget was raised/reset
+            const led=polyPveLedger(instanceId),left=polyPveCfg.useLarge?(polyPveCfg.autoResetPots?Number(polyPveCfg.maxLarge||0):Math.max(0,Number(polyPveCfg.maxLarge||0)-Number(led.large||0))):0;
+            if(Date.now()<Number(dmDry['polyPve:'+instanceId]||0)&&!left)return false;
+            if(left)delete dmDry['polyPve:'+instanceId];
+        }
 
         // Same stamina hierarchy as Shadowbridge/Priority and Castle:
         // current stamina -> verified normal Wave corpses -> normal guild-dungeon fallback
@@ -5107,7 +5166,15 @@ if(aliveNormals.length){
             }
             if(['unverified','safety-block','shadow-priority','stamina-unreadable'].includes(r.reason))return false;
         }
-        return (pfSta||0)>=cost;
+        if((pfSta||0)>=cost)return true;
+        {   // v5.1.3
+            const led=polyPveLedger(instanceId);
+            dmDry['polyPve:'+instanceId]=Date.now()+DM_DRY_MS;
+            const why=polyPveCfg.useLarge?`Large budget used (${Number(led.large||0)}/${polyPveCfg.maxLarge})`:'Large potions off';
+            polyPveSetStatus(`Out of stamina — ${why}, no corpse to level from. Resting 10 min (raise Large or Reset PvE pots to continue now)`,instanceId);
+            pfLog('Cube PvE out of stamina',`#${instanceId} | ${why} | corpses gave nothing | next check in 10 min`);
+        }
+        return false;
     }
 
     async function polyPveEnsureHealth(m){
@@ -5307,7 +5374,7 @@ if(aliveNormals.length){
             pfLog('Cube PvE blocked by active farmer',`#${instanceId} | ${pfAutomationBusyDetail()}`);
             return false;
         }
-        if(!manual&&await dmAfBlocksAutoRun(`Cube PvE #${instanceId}`)){polyPveSetStatus('Cube PvE waiting — game Auto Farm is ON (left running)',instanceId);return false;}
+        if(!manual&&await dmAfBlocksAutoRun(`Cube PvE #${instanceId}`)){dmClearWait('cube');polyPveSetStatus('Cube PvE waiting — game Auto Farm is ON (left running)',instanceId);return false;}
         if(polyPveBusy)return false;
         if(!pfAcquireRunLease(`Cube PvE max loot #${instanceId}`)){
             dmNoteWaiting('cube');
@@ -5417,6 +5484,7 @@ if(aliveNormals.length){
                         polyPveSetStatus(`Cube PvE yielded — Shadowbridge #${pfShadowPreempt.instanceId} starts first`,instanceId,next.mob.locId);
                         break;
                     }
+                    if(result==='stamina'&&Date.now()<Number(dmDry['polyPve:'+instanceId]||0)){polyPveRunOutcome='idle';break;}   // v5.1.3
                     if(result==='stamina'||result==='health'||result==='error'){
                         polyPveRunOutcome='blocked';
                         polyPveSetStatus(`Cube PvE paused: ${result} — watcher will retry while AUTO remains ON`,instanceId,next.mob.locId);
@@ -5487,9 +5555,10 @@ if(aliveNormals.length){
                 if(polyPveBusy)break;
                 const outcome=await polyPveRunInstance(id);
                 if(outcome==='idle')sawIdle=true;
-                else if(outcome==='activity')sawActivity=true;
+                else if(outcome==='activity'){sawActivity=true;dmNoteBusyWork('cube');}
                 else sawOther=true;
             }
+            if(sawIdle&&!sawActivity)dmNoteIdle('cube');   // v5.1.2: nothing to do → don't hold the queue
             if(sawActivity){if(polyPveCfg.autoAttack)pfCubeActivityAt=Date.now();polyPveScheduleWatcher('activity');}
             else if(sawIdle)polyPveScheduleWatcher('idle');
             else polyPveScheduleWatcher(sawOther?'other':'idle');
@@ -5527,6 +5596,7 @@ if(aliveNormals.length){
         pfLog('RUN PVE clicked',`#${instanceId} | ${pfAutomationBusyDetail()}`);
         polyPveRunInstance(instanceId,{manual:true}).then(outcome=>polyPveScheduleWatcher(outcome||'other'));
     };
+    window.polyPveSetAutoReset=function(event){event?.stopPropagation?.();polyPveCfg.autoResetPots=!!event.target.checked;polyPveSaveCfg();pfLog('Cube PvE potions',`Auto-reset ${polyPveCfg.autoResetPots?'ON':'OFF'}`);};
     window.polyPveResetPots=function(event,instanceId){
         event?.stopPropagation?.();
         if(castleBusy||polyPveBusy||pfActive||pfAutoBusy){polyPveSetStatus('Cannot reset potion counters while combat automation is running',instanceId,polyPveCurrentLoc);return;}
@@ -5536,7 +5606,7 @@ if(aliveNormals.length){
         window.scanMobs?.();
     };
 
-    setInterval(polyPveWatcher,POLY_PVE_WATCH_TICK);
+    dmWT.interval(polyPveWatcher,POLY_PVE_WATCH_TICK);
     // Fast refresh bootstrap below starts enabled Cube PvE automation; interval remains fallback.
 
     async function pfProgressAFromMonsters(instanceId,mobs){
@@ -7006,7 +7076,7 @@ definitive.add(key);runDead++;progressed=true;
     };
     window.addEventListener('pagehide',()=>pfPublishShadowReady('',false));
     setTimeout(pfWatchShadowbridgeOpen,700);
-    setInterval(pfWatchShadowbridgeOpen,5000);
+    dmWT.interval(pfWatchShadowbridgeOpen,5000);
 
     async function fetchMatchNumbers(nodeId, instanceId) {
         try {
@@ -8000,7 +8070,7 @@ definitive.add(key);runDead++;progressed=true;
                                     <label title="Maximum Health Potions per Castle instance (shared hard cap 100 with stamina potions)." style="font-size:10px;color:#bbb;">HP max <input type="number" min="0" max="100" value="${castleCfg.maxHealth}" onchange="window.castleSetMaxHealth(event)" onclick="event.stopPropagation()" style="width:42px;background:#171722;color:#fff;border:1px solid #1976d2;border-radius:4px;padding:3px;"> <span style="color:#777;">used ${led.health}</span></label>
                                     <button onclick="window.castleRunNow(event,'${inst.id}')" style="background:#1565c0;color:#fff;border:none;border-radius:4px;padding:3px 7px;font-size:10px;font-weight:bold;cursor:pointer;">▶ RUN CASTLE</button>
                                     <button class="dm-progress-btn" onclick="window.dmShowProgress(event,'${inst.id}','castle')" title="Per-monster check: your damage vs. its target, which ones are capped, still pending, died short or were missed" style="background:#37474f;color:#fff;border:1px solid #64b5f6;border-radius:4px;padding:3px 7px;font-size:10px;font-weight:bold;cursor:pointer;">📊 PROGRESS</button><div class="dm-progress" data-instance-id="${inst.id}" style="flex-basis:100%;"></div>
-                                    <button onclick="window.castleResetPots(event,'${inst.id}')" title="Reset only the per-instance Castle potion counters." style="background:#333;color:#bbb;border:1px solid #555;border-radius:4px;padding:3px 7px;font-size:10px;cursor:pointer;">Reset pots</button>
+                                    <button onclick="window.castleResetPots(event,'${inst.id}')" title="Reset only the per-instance Castle potion counters." style="background:#333;color:#bbb;border:1px solid #555;border-radius:4px;padding:3px 7px;font-size:10px;cursor:pointer;">Reset pots</button><label title="When the Large budget is used up, start a new batch automatically instead of stopping." style="font-size:10px;color:#bbb;cursor:pointer;margin-left:6px;"><input type="checkbox" onclick="window.castleSetAutoReset(event)" ${castleCfg.autoResetPots?'checked':''} style="vertical-align:middle;"> Auto-reset</label>
                                 </div>
                                 <div class="castle-auto-state" data-instance-id="${inst.id}" role="status" style="font-size:10px;color:${activeColor};margin-top:7px;font-weight:700;">${castleState}</div>
                             </div>
@@ -8048,7 +8118,7 @@ definitive.add(key);runDead++;progressed=true;
                             <label title="Maximum Health Potions per Cube PvE instance (shared hard cap 100 with stamina potions)." style="font-size:10px;color:#bbb;">HP max <input type="number" min="0" max="100" value="${polyPveCfg.maxHealth}" onchange="window.polyPveSetMaxHealth(event)" onclick="event.stopPropagation()" style="width:42px;background:#171722;color:#fff;border:1px solid #00897b;border-radius:4px;padding:3px;"> <span style="color:#777;">used ${pveLed.health}</span></label>
                             <button onclick="window.polyPveRunNow(event,'${inst.id}')" style="background:#00796b;color:#fff;border:none;border-radius:4px;padding:3px 7px;font-size:10px;font-weight:bold;cursor:pointer;">▶ RUN PVE</button>
                             <button class="dm-progress-btn" onclick="window.dmShowProgress(event,'${inst.id}','cube')" title="Per-monster check: your damage vs. its target, which ones are capped, still pending, died short or were missed" style="background:#37474f;color:#fff;border:1px solid #00897b;border-radius:4px;padding:3px 7px;font-size:10px;font-weight:bold;cursor:pointer;">📊 PROGRESS</button><div class="dm-progress" data-instance-id="${inst.id}" style="flex-basis:100%;"></div>
-                            <button onclick="window.polyPveResetPots(event,'${inst.id}')" style="background:#333;color:#bbb;border:1px solid #555;border-radius:4px;padding:3px 7px;font-size:10px;cursor:pointer;">Reset PvE pots</button>
+                            <button onclick="window.polyPveResetPots(event,'${inst.id}')" style="background:#333;color:#bbb;border:1px solid #555;border-radius:4px;padding:3px 7px;font-size:10px;cursor:pointer;">Reset PvE pots</button><label title="When the Large budget is used up, start a new batch automatically instead of stopping." style="font-size:10px;color:#bbb;cursor:pointer;margin-left:6px;"><input type="checkbox" onclick="window.polyPveSetAutoReset(event)" ${polyPveCfg.autoResetPots?'checked':''} style="vertical-align:middle;"> Auto-reset</label>
                         </div>
                         <div class="poly-pve-auto-state" data-instance-id="${inst.id}" role="status" style="font-size:10px;color:${pveColor};margin-top:6px;font-weight:700;">${pveState}</div>
                     </div>`;
@@ -8628,7 +8698,7 @@ const safeUrl = dmEscHtml(url);
 <div id="Dungeon-dropdown-content" style="display:none;position:fixed;left:50%;transform:translateX(-50%);top:60px;width:95vw;max-width:700px;background:rgba(18,18,24,0.90);box-shadow:0 10px 40px rgba(0,0,0,0.9);max-height:calc(100vh - 150px);border-radius:12px;padding:0;z-index:1000;border: 1px solid rgba(255,255,255,0.15);overflow:hidden;backdrop-filter:blur(15px);font-family:sans-serif;">
     <div style="background:linear-gradient(90deg,rgba(255,211,105,0.15),rgba(0,0,0,0));padding:12px 15px;border-bottom:1px solid #FFD369;display:flex;align-items:center;position:relative;justify-content:center;">
         <span style="color:#FFD369;font-weight:800;font-size:14px;text-transform:uppercase;letter-spacing:1px;">⚔️ [DA] Dagorath Alliance ⚔️</span>
-        <span style="font-size:10px;color:#666;position:absolute;right:15px;">V5.1.1</span>
+        <span style="font-size:10px;color:#666;position:absolute;right:15px;">V5.1.4</span>
     </div>
 <div id="dm-auto-status" role="status" aria-live="polite" style="padding:8px 12px;background:#101820;border-bottom:2px solid #66bb6a;color:#66bb6a;font-size:11px;font-weight:800;text-align:center;white-space:normal;overflow-wrap:anywhere;">● AUTO: checking status...</div>
     <div id="dm-tabs-header" style="display:flex;justify-content:center;background:rgba(0,0,0,0.3);padding:0 5px;gap:2px;border-bottom:1px solid #222;">
@@ -9178,6 +9248,6 @@ const safeUrl = dmEscHtml(url);
         } catch { }
     }
     setTimeout(dmBackgroundCubeCheck, 3500);
-    setInterval(()=>{ if(!pfPageUnloading) dmBackgroundCubeCheck(); }, 120000);
+    dmWT.interval(()=>{ if(!pfPageUnloading) dmBackgroundCubeCheck(); }, 120000);
 
 })();

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Dagorath-PvP-SkillPlayer
 // @namespace    http://tampermonkey.net/
-// @version      3.0
+// @version      3.0.1
 // @updateURL    https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-pvp-skillplayer.user.js
 // @downloadURL  https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-pvp-skillplayer.user.js
 // @description  Plays your PvP turns for you. AUTO PLAY kept off all battle, follows your build exactly and re-plans the best combination from your real tokens if it can't; background-tab safe.
@@ -20,6 +20,10 @@
 // @noframes
 // @run-at       document-idle
 // ==/UserScript==
+
+// Patched copy (Onponmon), based on Dagorath-PvP-SkillPlayer 3.0:
+//   3.0.1 (2026-12-24): solo loop. "Run solo matches" queues, plays and returns to the lobby until the
+//   solo tokens are at 0, then switches itself off. Off until pressed; never refills tokens.
 
 function dagSkillPlayerMain(SCRIPT_VERSION) {
     'use strict';
@@ -1168,7 +1172,180 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
             setTimeout(() => { acting = false; }, ACTION_DELAY_MS);
         }
     }
-    let tickTimer = setInterval(tick, 300);
+
+    // ---------------------------------------------------------------------
+    // SOLO LOOP (added in this patched copy, not by the Dagorath Alliance)
+    // Lobby: check the solo tokens -> press the game's own "Find Solo Match" -> the Skill Player plays the
+    // battle -> back to the lobby. At 0 tokens it switches itself off. It never touches the refill buttons.
+    // The state lives in sessionStorage: only the tab you started it in loops, and it survives page loads.
+    // Every wait compares clock times inside loopTick (driven by the Worker clock), so hidden tabs keep going.
+    // ---------------------------------------------------------------------
+    const LOOP = { LOBBY_MS: 3000, END_MS: 4000, RETRY_MS: 60000, NO_REPLY_MS: 45000, STUCK_MS: 180000, NET_MS: 30000, STALE_MS: 600000, MAX_FAILS: 5 };
+    const LOOP_KEY = NS + ':soloLoop';
+    const loopGet = () => { try { return JSON.parse(sessionStorage.getItem(LOOP_KEY) || 'null') || {}; } catch { return {}; } };
+    const loopSave = (o) => { try { sessionStorage.setItem(LOOP_KEY, JSON.stringify(o)); } catch {} };
+    const loopOn = () => loopGet().on === true;
+    const pageAt = Date.now();
+    const lp = { nextAt: pageAt + LOOP.LOBBY_MS, clickedAt: 0, reply: null, realAlert: null, endedAt: 0, sig: '', sigAt: pageAt, leaving: false, leaveAt: 0, text: '' };
+
+    function loopSay(text) { lp.text = text; loopDraw(); }
+    function loopRestoreAlert() { if (lp.realAlert) { window.alert = lp.realAlert; lp.realAlert = null; } }
+    function loopStop(why) {
+        const st = loopGet();
+        if (!st.on) return;
+        Object.assign(st, { on: false, queued: false, why, endAt: Date.now() });
+        loopSave(st);
+        loopRestoreAlert();
+        lp.clickedAt = 0; lp.text = '';
+        console.log('[SkillPlayer] solo loop stopped:', why);
+        try { refreshPanelIfNeeded(true); } catch {}   // not ready yet while the script is still starting
+    }
+    function loopStart() {
+        const now = Date.now();
+        setEnabled(true);                           // the loop needs "Play my turns"
+        loopSave({ on: true, startAt: now, beat: now, played: 0, won: 0, fails: 0, reloads: 0, queued: false, last: '' });
+        Object.assign(lp, { nextAt: now + LOOP.LOBBY_MS, clickedAt: 0, reply: null, endedAt: 0, sig: '', sigAt: now, leaving: false, leaveAt: 0, text: '' });
+        refreshPanelIfNeeded(true);
+    }
+    // Solo tokens as the lobby shows them ("Tokens: 27" in the Solo Ladder box); null when not on the page.
+    function loopTokens() {
+        const btn = document.querySelector('.js-matchmake[data-ladder="solo"], .js-refill[data-ladder="solo"]');
+        const box = btn && btn.closest('section');
+        for (const p of box ? box.querySelectorAll('.info-pill') : []) {
+            const m = (p.textContent || '').match(/tokens\s*:\s*([\d,]+)/i);
+            if (m) return Number(m[1].replace(/,/g, ''));
+        }
+        return null;
+    }
+    function loopFail(why) {
+        const st = loopGet();
+        st.fails = (st.fails || 0) + 1; st.queued = false;
+        loopSave(st);
+        if (st.fails >= LOOP.MAX_FAILS) return loopStop(`${LOOP.MAX_FAILS} problems in a row (last: ${why})`);
+        lp.nextAt = Date.now() + LOOP.RETRY_MS;
+        loopSay(`${why} - trying again in ${Math.round(LOOP.RETRY_MS / 1000)}s (${st.fails}/${LOOP.MAX_FAILS})`);
+    }
+    // Load a page only after checking that the site answers, so a dropped connection can't strand the tab
+    // on the browser's error page (where no script runs).
+    async function loopGo(url) {
+        if (lp.leaving || Date.now() < lp.leaveAt) return;
+        lp.leaving = true;
+        try {
+            const res = await withTimeout(fetch(url, { credentials: 'same-origin', cache: 'no-store' }), 20000);
+            if (!loopOn()) return;
+            if (res && res.ok) {
+                if (res.redirected && new URL(res.url).pathname !== new URL(url, location.href).pathname) return loopStop('the game sent us to another page (logged out?)');
+                loopSave({ ...loopGet(), beat: Date.now() });
+                location.href = url;
+                lp.leaveAt = Date.now() + LOOP.NET_MS;
+                return;
+            }
+        } catch {} finally { lp.leaving = false; }
+        lp.leaveAt = Date.now() + LOOP.NET_MS;
+        loopSay('No answer from the game - trying again');
+    }
+    function loopLobby(st, now) {
+        if (lp.clickedAt) {                          // queue pressed: the game moves to the battle by itself
+            if (lp.reply !== null) {
+                const msg = lp.reply;
+                lp.reply = null; lp.clickedAt = 0; loopRestoreAlert();
+                if (/token/i.test(msg)) return loopStop(`the game said "${msg.slice(0, 80)}"`);
+                return loopFail(msg.slice(0, 80) || 'Matchmaking failed');
+            }
+            if (now - lp.clickedAt > LOOP.NO_REPLY_MS) loopGo('/pvp.php');
+            return;
+        }
+        if (now < lp.nextAt) return;
+        // Queued before this page loaded, but no battle was opened.
+        if (st.queued) return loopFail('Queued, but no battle opened');
+        const tokens = loopTokens();
+        if (tokens === 0) return loopStop('out of tokens');
+        const btn = document.querySelector('.js-matchmake[data-ladder="solo"]');
+        if (tokens === null || !btn || btn.disabled) {
+            if (now - pageAt > LOOP.RETRY_MS) return loopGo('/pvp.php');
+            loopFail('Solo tokens or the match button not found');
+            return;
+        }
+        // The game reports matchmaking errors with alert(), which would freeze the tab all night: read it instead.
+        lp.reply = null;
+        if (!lp.realAlert) { lp.realAlert = window.alert; window.alert = (m) => { lp.reply = String(m == null ? '' : m); }; }
+        lp.clickedAt = now;
+        loopSave({ ...st, queued: true, beat: now });
+        loopSay(`Finding a match (${tokens} token${tokens === 1 ? '' : 's'} left)`);
+        btn.click();
+    }
+    function loopBattle(st, now) {
+        const solo = (() => { try { return !!IS_SOLO_BATTLE && !IS_SPECTATOR; } catch { return false; } })();
+        if (!solo) return loopSay('Waiting: this is not your solo match');
+        const id = new URLSearchParams(location.search).get('match_id') || '';
+        const match = pageReady() ? stateData.match : null;
+        if (match && match.ended) {
+            if (!lp.endedAt) {
+                lp.endedAt = now;
+                if (st.last !== id) {
+                    let mine = 'ally';
+                    try { mine = MY_BATTLE_SIDE; } catch {}
+                    st.played = (st.played || 0) + 1;
+                    if (String(match.winner_side || '') === mine) st.won = (st.won || 0) + 1;
+                }
+                loopSave({ ...st, last: id, queued: false, fails: 0, reloads: 0 });
+                loopSay('Match over - back to the lobby');
+            }
+            if (now - lp.endedAt >= LOOP.END_MS) loopGo('/pvp.php');
+            return;
+        }
+        if (st.queued) loopSave({ ...st, queued: false });
+        let sig = '';
+        try { sig = match ? `${match.turn_no}/${lastLogId}` : ''; } catch {}
+        if (sig !== lp.sig) { lp.sig = sig; lp.sigAt = now; loopSay('Playing'); }
+        else if (now - lp.sigAt > LOOP.STUCK_MS) {
+            if ((st.reloads || 0) >= LOOP.MAX_FAILS) return loopStop('the battle stopped moving');
+            loopSave({ ...st, reloads: (st.reloads || 0) + 1 });
+            lp.sigAt = now;
+            loopSay('Battle not moving - reloading');
+            loopGo(location.pathname + location.search);
+        }
+    }
+    function loopTick() {
+        const st = loopGet();
+        if (!st.on || !isPvpPage()) return;
+        const now = Date.now();
+        if (!isEnabled()) return loopStop('"Play my turns" was switched off');
+        if (now - (st.beat || 0) > 30000) { st.beat = now; loopSave(st); }
+        if (isLobby()) loopLobby(st, now);
+        else if (location.pathname === '/pvp_battle.php') loopBattle(st, now);
+    }
+    // Coming back to a tab whose loop died long ago (browser closed, tab restored) must not start queueing.
+    if (loopOn() && pageAt - (loopGet().beat || 0) > LOOP.STALE_MS) loopStop('the tab was away for too long');
+
+    function loopDraw() {
+        const el = document.getElementById(UI + 'LoopStat');
+        if (!el) return;
+        const st = loopGet();
+        const score = `${st.played || 0} played, ${st.won || 0} won`;
+        el.textContent = st.on ? `${lp.text || 'Starting'} · ${score}`
+            : st.why ? `Stopped ${new Date(st.endAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}: ${st.why} · ${score}`
+            : 'Plays solo matches until your tokens run out, then stops.';
+    }
+    function buildLoopBox() {
+        const on = loopOn();
+        const box = document.createElement('div');
+        box.style.cssText = 'margin-bottom:8px;';
+        const b = document.createElement('button');
+        b.type = 'button'; b.id = UI + 'LoopBtn';
+        b.textContent = on ? '⏹ Stop solo loop' : '🔁 Run solo matches';
+        b.title = on ? 'Stops queueing. The current battle is still played.' : 'Queues and plays solo matches in this tab until you have 0 solo tokens. Never refills tokens.';
+        b.style.cssText = btnCss + 'width:100%; padding:7px; font-weight:700;' + (on ? 'background:#6b2b2b;' : '');
+        b.onclick = () => { if (loopOn()) loopStop('stopped by you'); else loopStart(); refreshPanelIfNeeded(true); };
+        const stat = document.createElement('div');
+        stat.id = UI + 'LoopStat';
+        stat.style.cssText = 'margin-top:4px; font-size:10px; color:#9aa0be; line-height:1.35;';
+        box.append(b, stat);
+        return box;
+    }
+
+    const clock = () => { try { loopTick(); } catch (e) { console.warn('[SkillPlayer] solo loop:', e); } tick(); };
+    let tickTimer = setInterval(clock, 300);
     // v2.6: hidden tabs slow page timers down (Chrome: to once a second or even once a minute), so the
     // script reacted too late and the game played your turn. A Worker clock keeps ticking on time.
     try {
@@ -1178,9 +1355,9 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         wk.onmessage = () => {
             if (first) { first = false; clearInterval(tickTimer); tickTimer = null; }
             try { if (pageReady()) hybTimes(); } catch {}
-            tick();
+            clock();
         };
-        wk.onerror = () => { if (!tickTimer) tickTimer = setInterval(tick, 300); };
+        wk.onerror = () => { if (!tickTimer) tickTimer = setInterval(clock, 300); };
     } catch (e) { console.debug('[SkillPlayer] worker clock unavailable, using normal timers', e); }
 
     // Two battle tabs at once share the same saved turn count and can confuse each other.
@@ -2321,6 +2498,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         if (folded) {                               // folded: just the on/off switch, tokens and warnings
             panel.appendChild(toggleWrap);
             panel.appendChild(last);
+            panel.appendChild(buildLoopBox());
             const nEl = document.createElement('div');
             nEl.id = UI + 'Notice';
             nEl.style.cssText = 'display:none; padding:4px 6px; border-radius:6px; background:#2a2440; color:#e6d8ff; font-size:10px;';
@@ -2328,11 +2506,13 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
             document.documentElement.appendChild(panel);
             drawNotice();
             updateStatus();
+            loopDraw();
             return;
         }
         panel.appendChild(typeBox);
         panel.appendChild(toggleWrap);
         panel.appendChild(last);
+        panel.appendChild(buildLoopBox());
         if (getEditSet() === 'party') {   // v2.9: ⚡ Fast party fights (default ON)
             const fw = document.createElement('label');
             fw.className = 'sp-switch';
@@ -2395,6 +2575,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         document.documentElement.appendChild(panel);
         drawNotice();
         updateStatus();
+        loopDraw();
     }
 
     // What the script sees right now, to paste in a bug report (no passwords or account data).
