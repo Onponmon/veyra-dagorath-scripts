@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Dagorath-Dungeon + Gribble Farmer + Auto-Join Cube + Auto Shadow Army Progression
 // @namespace    urn:dagorath:local
-// @version      5.1.4
+// @version      5.1.4.3
 // @updateURL    https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-dungeon.user.js
 // @downloadURL  https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-dungeon.user.js
 // @description  Cooperative AUTO order: Shadowbridge collection > Wave mini-bosses > Solo PvP > Cube PvE > Castle > optional Shadowbridge final 7B. No waiting lock. Large Stamina Potions only; corpses first.
@@ -44,7 +44,14 @@
 // @exclude      https://www.veyragame.com/*logout*
 // @grant        none
 // @run-at       document-end
+// @noframes
 // ==/UserScript==
+// 5.1.4.3 (2026-12-26, not by Dagorath): finisher for Shadowbridge mobs and Gribble, marked "5.1.4.3": damage beyond a mob's
+//   last HP counts for loot, so a mob with too little HP left gets one big enough last swing instead of being skipped.
+//   Options A and C no longer stop at Gribble; one mob that can't be joined no longer stops the run.
+// 5.1.4.2 (2026-12-26, not by Dagorath): Shadowbridge fixes, marked "5.1.4.2" in the code: option C hits ordinary mobs too;
+//   the boss starts sooner and tops up stamina before joining; ⚙️ DMG targets raise treat mobs and the boss; no double names.
+// 5.1.4.1 (2026-12-26, not by Dagorath): doesn't run in frames, so no menu button in the game's pop-up windows (expeditions etc.).
 
 (function () {
     'use strict';
@@ -52,9 +59,10 @@
     // and no farming should ever touch them). Backup for the @exclude lines above.
     if (/paypal|checkout|payment|purchase|billing|stripe|login|register|logout|signup|signin/i.test(location.pathname + location.search)) return;
 
-    // Internal heal iframe: let the game's native battle scripts run, but do not
-    // start a second copy of this dungeon automation inside the iframe.
-    if (window.top !== window.self && new URLSearchParams(location.search).has('_heal')) return;
+    // Any iframe (the game's expedition pop-ups, our internal heal iframe): the page around it
+    // already runs this script, so no second menu button and no second copy of the automation.
+    // Backup for @noframes above.
+    if (window.top !== window.self) return;
 
     const O = window.location.origin;
     const URLS = {
@@ -191,7 +199,7 @@
     function pfCollectionMeta(m){
         return PF_COLLECTION_TARGETS[pfNorm(m?.name)] || null;
     }
-    // In this game overkill does NOT count. Only server-read LIVE current HP may
+    // 5.1.4.3: overkill DOES count (see dmFinisherPlan). Only server-read LIVE current HP may
     // establish eligibility; max HP is NEVER a substitute for this check.
     function pfCollectionStrictHp(m){
         const hp=Number(m?.currentHp),max=Number(m?.maxHp);
@@ -200,7 +208,7 @@
     function pfCollectionTiers(m,gribble=false){
         // Boss is never a normal loot target; only the explicit post-clear
         // Shadowbridge boss stage is allowed to use this 7B tier.
-        if(Number(m?.locId)===PF_SHADOW_BOSS_LOC)return [dmShadowBossCap()];
+        if(Number(m?.locId)===PF_SHADOW_BOSS_LOC)return [dmCustomCap(m?.name)||dmShadowBossCap()]; // 5.1.4.2: the boss's own ⚙️ DMG target counts here too
         if(gribble||pfNorm(m?.name)===PF_GRIBBLE)return [dmGribbleTarget()];
         const custom=dmCustomCap(m?.name);
         if(custom>0)return [custom];
@@ -210,6 +218,48 @@
         const def=dmDefaultCap(m?.name);
         return def>0?[def]:[];
     }
+    /* 5.1.4.3 FINISHER. The swing that kills a mob is credited in full, also beyond its last HP, so a loot
+       target stays reachable as long as (1) the swings before the last can't kill it, even with a critical,
+       and (2) the last one covers what is still missing, even on a low roll. The range (damage per stamina,
+       lowest / highest) comes from this player's own recent hits. Not for the boss: billions are missing there. */
+    const DM_HITS_KEY='dagorath_pf_hit_samples_v1',DM_HITS_MAX=80,DM_HITS_AGE=3*86400000;
+    function dmHitSamples(){try{const x=JSON.parse(localStorage.getItem(DM_HITS_KEY)||'[]');return Array.isArray(x)?x.filter(h=>h&&h.v>0&&Date.now()-h.at<DM_HITS_AGE):[]}catch{return []}}
+    function dmHitSample(name,skill,damage){
+        if(!(damage>0)||!(skill?.cost>0)||skill.k==='FIREBALL'||skill.id===4)return;
+        try{localStorage.setItem(DM_HITS_KEY,JSON.stringify([...dmHitSamples(),{n:dmCanon(name),v:damage/skill.cost,at:Date.now()}].slice(-DM_HITS_MAX)))}catch{}
+    }
+    function dmHitRange(name){
+        const all=dmHitSamples();if(!all.length)return null;
+        const own=all.filter(h=>h.n===dmCanon(name)),pool=own.length>=4?own:all,few=pool.length<10;
+        const lo=Math.min(...pool.map(h=>h.v))*(few?0.9:0.97);
+        // Few hits seen: allow for a critical that hasn't shown up yet.
+        return {lo,hi:Math.max(Math.max(...all.map(h=>h.v))*1.1,few?lo*2:0)};
+    }
+    // Cheapest safe way to deal 'need' to a mob with 'hp' left (hp < need), or null. Only .first is swung;
+    // the plan is made again with the HP left after it. rivals: others are hitting it too, prefer one swing.
+    function dmFinisherPlan(m,need,hp,rivals=false){
+        if(!(need>0)||!(hp>0)||Number(m?.locId)===PF_SHADOW_BOSS_LOC)return null;
+        const skills=dmAttackList(m.name,PF_SKILLS).filter(k=>k.cost<=(pfMaxSta>0?pfMaxSta:Infinity));
+        const range=dmHitRange(m.name);
+        if(!range){ // nothing measured yet: one Legendary (or Ultimate) at once, a test Slash could kill it
+            const big=skills.filter(k=>k.cost<=200).sort((a,b)=>b.cost-a.cost)[0];
+            return big?.cost>=100?{first:big,cost:big.cost,swings:1}:null;
+        }
+        const openers=skills.filter(k=>k.cost>=10).sort((a,b)=>b.cost-a.cost);
+        let best=null,single=null;
+        const offer=p=>{if(!best||p.cost<best.cost||(p.cost===best.cost&&p.swings<best.swings))best=p};
+        for(const last of skills){
+            const missing=Math.ceil(need/range.lo-last.cost);
+            if(missing<=0){const p={first:last,cost:last.cost,swings:1};if(!single||p.cost<single.cost)single=p;offer(p);continue;}
+            for(let open=Math.ceil(missing/10)*10;open*range.hi<hp;open+=10){
+                const parts=[];let left=open;
+                for(const o of openers)while(left>=o.cost&&parts.length<4){parts.push(o);left-=o.cost;}
+                if(left||parts.length>3)continue;
+                offer({first:parts[0],cost:open+last.cost,swings:parts.length+1});break;
+            }
+        }
+        return rivals&&single?single:best;
+    }
     function pfCollectionReachableCap(m,personalDamage,liveHp,ceiling=Infinity,gribble=false){
         const damage=Number(personalDamage);
         if(!Number.isFinite(damage)||damage<0||!Number.isFinite(liveHp)||liveHp<0)return 0;
@@ -218,7 +268,7 @@
         if(!tiers.length&&Number.isFinite(ceiling)&&ceiling>0)tiers=[ceiling];
         // Higher still-available reward tier preferred; an already achieved
         // smaller tier is returned to signal 'no additional attainable loot'.
-        const possible=tiers.filter(t=>t<=damage+liveHp);
+        const possible=tiers.filter(t=>t<=damage+liveHp||!!dmFinisherPlan(m,t-damage,liveHp)); // 5.1.4.3: or with a finisher
         return possible.length?possible[possible.length-1]:0;
     }
     async function pfCollectionReadCurrentMob(m){
@@ -969,13 +1019,13 @@
         add('Pip Tanglefoot','shadowbridge',10*M,3);
         add('Rukka the Wolf Raider','shadowbridge',10*M,3);
         add('Hruk Forge-Eater','shadowbridge',6*M,3);
-        add('Zogra Frostbane','shadowbridge',6*M,3);
+        add('Zorgra Frost-Vein','shadowbridge',6*M,3);
         // Plunder Warrens (2)
         add('Gribble Junk-Magus','shadowbridge',0,2);       // follows the Gribble 1M/10M setting
-        add('Makra the Marble','shadowbridge',6*M,2);
+        add('Makra the Mireborn','shadowbridge',6*M,2);
         add('Shagra Bone-singer','shadowbridge',4*M,2);    // treat 4M (max 6M)
         add('Talla Flint-stem','shadowbridge',9*M,2);
-        add('Uzrul','shadowbridge',6*M,2);
+        add('Urzul Iron-Tusks','shadowbridge',6*M,2);
         // Brood Pits (1)
         add('Krak One-Horn','shadowbridge',6*M,1);
         add('Nib Wickfingers','shadowbridge',6*M,1);       // 2 small treats at 6M
@@ -985,7 +1035,7 @@
         // Territory Center (4)
         add('Rugskull','shadowbridge',6*M,4);
         add('Gorvash the Stone-ram','shadowbridge',10*M,4);
-        add('Thalka Bloodhowl','shadowbridge',6*M,4);
+        add('Tharka Blood-Howl','shadowbridge',6*M,4);
         // Boss Room (5)
         add('Prince Grixkar The Hybrid','shadowbridge',0,5);   // follows the Boss 2B/3B/7B setting
         // Castle of the Fallen Prince — normal mobs 5B, the Prince 6B
@@ -1022,11 +1072,14 @@
         for(let i=1;i<=m;i++){const cur=[i];for(let j=1;j<=n;j++)cur[j]=Math.min(prev[j]+1,cur[j-1]+1,prev[j-1]+(a[i-1]===b[j-1]?0:1));prev=cur;}
         return prev[n];
     }
+    // 5.1.4.2: guessed names from Dagorath's list → the game's, so targets saved under the old ones still count.
+    const DM_OLD_NAMES={'uzrul':'urzul iron-tusks','makra the marble':'makra the mireborn','zogra frostbane':'zorgra frost-vein','thalka bloodhowl':'tharka blood-howl'};
     const dmCanonCache=new Map();
     const dmFirstTok=n=>dmNormName(n).replace(/^the /,'').split(/[\s-]+/)[0]||'';
     function dmCanon(name){
         const k=dmNormName(name);if(!k)return '';
         if(DM_KNOWN_MONSTERS[k])return k;
+        if(DM_OLD_NAMES[k])return DM_OLD_NAMES[k];
         if(dmCanonCache.has(k))return dmCanonCache.get(k);
         const dk=dmDupKey(name),keys=Object.keys(DM_KNOWN_MONSTERS);
         let hit=keys.find(x=>dmDupKey(DM_KNOWN_MONSTERS[x].name)===dk);
@@ -1080,6 +1133,10 @@
         };
         for(const [k,r] of Object.entries(seenRaw))absorb(k,r);
         for(const k of Object.keys(caps))if(!seen[dmCanon(k)])absorb(k,{name:k,family:'',req:0});
+        for(const k of Object.keys(DM_OLD_NAMES)){ // 5.1.4.2: show values saved under an old name
+            const ck=DM_OLD_NAMES[k];
+            if(caps[k]&&!caps[ck])caps[ck]=caps[k];if(disabled.has(k))disabled.add(ck);if(atk[k]&&!atk[ck])atk[ck]=atk[k];
+        }
         const order={shadowbridge:0,castle:1,cube:2};
         const knownOrd=x=>seen[x]?.ord??999;
         const place=r=>r.loc>0?dmRoomRank(r.loc)*1000+(Number(r.pos)||0):r.dloc>0?dmRoomRank(r.dloc)*1000+500:99999;
@@ -1121,7 +1178,7 @@
         el.querySelectorAll('input[data-dm-active]').forEach(cb=>cb.addEventListener('change',e=>{
             e.stopPropagation();
             const set=dmLoadDisabled(),k=cb.dataset.dmActive;
-            if(cb.checked)set.delete(k);else set.add(k);
+            if(cb.checked){for(const x of [...set])if(x===k||dmCanon(x)===k)set.delete(x);}else set.add(k); // 5.1.4.2: every spelling
             dmSaveDisabled(set);dmDisabledLogged.clear();
             cb.closest('tr').style.opacity=cb.checked?'':'.45';
             pfLog(cb.checked?'Monster active':'Monster inactive',seen[k]?.name||k);
@@ -3730,6 +3787,11 @@ if(!(await pfJoin(m)))return{ok:false,reason:'join'};
                 pfLog('Calibration lower loot tier',`${m.name} #${m.dgmid}: ${pfFmt(cap)} -> ${pfFmt(possible)} before initial attack`);
                 cap=possible;
             }
+            if(Number(m.locId)!==PF_SHADOW_BOSS_LOC&&cap-seen>pfCollectionStrictHp(fresh)){ // 5.1.4.3
+                pfLog('Calibration skipped',`${m.name} #${m.dgmid}: ${pfFmt(fresh.currentHp)} HP left for ${pfFmt(cap-seen)} missing damage; finisher without a test Slash`);
+                pfSlash=dmHitRange(m.name)?.lo||null;
+                return{ok:true,reason:'finisher',mob:m,cap};
+            }
         }
         if(!(await pfEnsure(1)))return{ok:false,reason:'stamina'};
 
@@ -3802,6 +3864,7 @@ if(!(await pfJoin(m)))return{ok:false,reason:'join'};
         // lower the normalized baseline automatically through pfRecord().
         pfSlash=hit;
         pfObs.SLASH=hit;
+        dmHitSample(m.name,PF_SLASH,hit);
         pfLog('Calibration',`${m.name}: Slash ${pfFmt(hit)} | cap ${pfFmt(cap)}`);
         showStatusPanel(`🎯 Initial Slash ≈ ${pfFmt(hit)} — live correction enabled`,'#4caf50');
         await sleep(PF_DELAY);
@@ -3817,7 +3880,10 @@ if(!(await pfJoin(m)))return{ok:false,reason:'join'};
             // Re-read the dungeon on every attempt. Candidate order uses the same
             // remaining-first scheduler as the real farm, so resumed partial caps
             // are preferred over untouched higher-remaining targets.
-            let candidates=pfSort(await pfPlan(id,(collectionOnly||['AUTO','C'].includes(pfCfg.strategy))?'LOOT':'A',onlyDgmid),'LOOT');
+            // 5.1.4.2: full loot (D, shown as C) calibrates on its own plan. 'LOOT' knows only the treat/potion
+            // mobs, so every ordinary mob failed here and the sequence went to rest as "no stamina".
+            const calProfile=pfCfg.strategy==='D'&&onlyDgmid!=null?'D':(collectionOnly||['AUTO','C'].includes(pfCfg.strategy))?'LOOT':'A';
+            let candidates=pfSort(await pfPlan(id,calProfile,onlyDgmid),'LOOT');
             if(targetFilter)candidates=candidates.filter(x=>targetFilter(x.mob));
             if(!candidates.length){
                 const alive=await pfAlive(id),fallback=[];
@@ -3890,13 +3956,15 @@ if(!(await pfJoin(m)))return{ok:false,reason:'join'};
     async function pfAttack(x){
         if(pfBossDisabledForMob(x.mob))return'disabled';
         const m=x.mob;if(!(await pfJoin(m)))return'join';if(!(await pfEnsureHealth(m)))return'health';let total=await pfDamage(m),zero=0,err=0;
-        if(pfProfile==='LOOT'||pfProfile==='SB_BOSS'){
+        let liveHp=null,rivals=false; // 5.1.4.3
+        {   // 5.1.4.3: every profile looks at the live HP (was LOOT and SB_BOSS only)
             const fresh=await pfCollectionReadCurrentMob(m);
             if(!fresh)return'unreachable';
             const viable=pfCollectionReachableCap(m,total,pfCollectionStrictHp(fresh),x.cap,false);
             if(!viable)return'unreachable';
             if(viable<x.cap){pfLog('Loot tier reduced before attack',`${m.name}: ${pfFmt(x.cap)} -> ${pfFmt(viable)}`);x.cap=viable;}
             if(total>=x.cap)return'ok';
+            liveHp=pfCollectionStrictHp(fresh);
         }
         pfTarget=`${m.name} — ${LOC_NAMES[m.locId]} — ${pfFmt(total)}/${pfFmt(x.cap)}`;pfUpdate();
         while(pfActive&&!pfStopFlag&&total<x.cap){
@@ -3904,13 +3972,32 @@ if(!(await pfJoin(m)))return{ok:false,reason:'join'};
             const rem=x.cap-total;
             let sk=null;
 
+            // 5.1.4.3 finisher: less HP left than damage missing.
+            if(liveHp!==null&&rem>liveHp&&Number(m.locId)!==PF_SHADOW_BOSS_LOC){
+                const plan=dmFinisherPlan(m,rem,liveHp,rivals);
+                if(!plan)return'unreachable';
+                if((pfSta||0)<plan.cost){
+                    // All swings must be paid for before the first one.
+                    if(!(await pfEnsure(plan.cost))){
+                        pfLog('Finisher skipped',`${m.name} #${m.dgmid}: needs ${plan.cost} stamina, have ${pfSta??'?'}`);
+                        return (pfSta||0)<1?'stamina':'unreachable';
+                    }
+                    const again=await pfCollectionReadCurrentMob(m);
+                    if(!again)return'dead';
+                    liveHp=pfCollectionStrictHp(again);
+                    continue;
+                }
+                sk=plan.first;
+                pfLog('Finisher',`${m.name} #${m.dgmid} | ${pfFmt(liveHp)} HP left, ${pfFmt(rem)} missing | ${sk.label} now, ${plan.cost} stamina in ${plan.swings} swing(s)${rivals?' | others are hitting it':''}`);
+            }
+
             // FIREBALL POLICY:
             // - only on 10M+ targets;
             // - only when 200 current stamina is already available (never drink LSP just to unlock it);
             // - only when the remaining cap is at least what a normal 200-stamina Legendary
             //   is expected to cover, so Fireball does not waste stamina on a small remainder;
             // - natural MP first; optional mana potions are a separate per-instance budget.
-            if(pfCfg.useFireball && x.cap>=10_000_000 && (pfSta||0)>=PF_FIREBALL.cost){
+            if(!sk && pfCfg.useFireball && x.cap>=10_000_000 && (pfSta||0)>=PF_FIREBALL.cost){
                 const normal200=Math.max(1,(pfSlash||0)*200);
                 if(rem>=normal200){
                     let mana=await pfPlayerMana(m);
@@ -3984,21 +4071,23 @@ const before=Number(mana?.cur)||0;
                 if(hit>0)pfFireballPerSta=hit/PF_FIREBALL.cost;
                 pfMana=Math.max(0,(pfMana??PF_FIREBALL.manaCost)-PF_FIREBALL.manaCost);
                 pfLog('Fireball',`${m.name} | +${pfFmt(hit)} | ${pfFmt(hit/PF_FIREBALL.cost)} dmg/stam | estimated MP ${pfMana}`);
-            }else pfRecord(sk,hit);
+            }else{pfRecord(sk,hit);dmHitSample(m.name,sk,hit);}
             if(rep<=total){if(++zero>=3)return'zero'}else zero=0;total=rep;
             pfLog('Hit',`${m.name} | ${sk.label} | +${pfFmt(hit)} | ${pfFmt(total)}/${pfFmt(x.cap)} | sta ${pfSta}`);
             pfTarget=`${m.name} — ${pfFmt(total)}/${pfFmt(x.cap)} — ${sk.label}`;pfUpdate();
             if(total>=x.cap)return'ok';
-            if(pfProfile==='LOOT'||pfProfile==='SB_BOSS'){
+            {   // 5.1.4.3: every profile
                 let remainingHp=pfCollectionResponseHp(d);
                 if(remainingHp===null){
                     const fresh=await pfCollectionReadCurrentMob(m);
                     if(!fresh)return'unreachable';
                     remainingHp=pfCollectionStrictHp(fresh);
                 }
+                if(liveHp!==null&&remainingHp<liveHp-hit*1.02)rivals=true;
+                liveHp=remainingHp;
                 const viable=pfCollectionReachableCap(m,total,remainingHp,x.cap,false);
                 if(!viable){
-                    pfLog('AUTO in-combat no-overkill stop',`${m.name} #${m.dgmid}: damage ${pfFmt(total)} + HP ${pfFmt(remainingHp)} insufficient for any remaining loot`);
+                    pfLog('AUTO in-combat no-overkill stop',`${m.name} #${m.dgmid}: damage ${pfFmt(total)} + HP ${pfFmt(remainingHp)} insufficient for any remaining loot, also with a finisher`);
                     return'unreachable';
                 }
                 if(viable<x.cap){
@@ -5735,7 +5824,7 @@ if(aliveNormals.length){
                 continue;
             }
             const info=pfCollectionMeta(mob);
-            if(info)result.push({mob,group:info.group,cap:info.cap,loot:info.loot,gribble:false});
+            if(info)result.push({mob,group:info.group,cap:dmCustomCap(mob.name)||info.cap,loot:info.loot,gribble:false});
         }
         return pfSort(result,'LOOT');
     }
@@ -5751,8 +5840,9 @@ if(aliveNormals.length){
         const profile=['A','B','D'].includes(mode)?mode:'B';
         const plan=await pfPlan(instanceId,profile);
         const rows=plan.map(x=>({
-            mob:x.mob,cap:x.cap,group:pfCollectionMeta(x.mob)?.group??1,
-            loot:`${profile} loot`,gribble:false
+            // 5.1.4.3: Gribble has its own routine; the normal one refuses it and the run stopped there.
+            mob:x.mob,cap:x.cap,group:pfNorm(x.mob.name)===PF_GRIBBLE?2:pfCollectionMeta(x.mob)?.group??1,
+            loot:`${profile} loot`,gribble:pfNorm(x.mob.name)===PF_GRIBBLE
         }));
         const existing=new Set(rows.map(x=>String(x.mob.dgmid)));
         for(const x of base){
@@ -5845,7 +5935,7 @@ const reusedAutoCalibration=!!(opts.autoSequence && opts.targetDgmid!=null &&
                 }
                 await pfRefreshSta();
                 const resourceHint=calibration.reason==='stamina'?'no usable stamina/LSP':calibration.reason==='health'?'HP/heal unavailable':'all candidate targets died/changed or became invalid';
-                throw Error(`Calibration failed after ${calibration.attempts||0}/5 target attempts — ${resourceHint} | stamina ${pfSta==null?'unreadable':pfSta+'/'+(pfMaxSta||'?')}`);
+                throw Error(`Calibration failed after ${calibration.attempts||0}/5 target attempts — ${resourceHint} | STA ${pfSta==null?'unreadable':pfSta+'/'+(pfMaxSta||'?')}`);
             }
             if(opts.targetDgmid!=null && calibration.cap>0 && Number(opts.targetCap)>calibration.cap){
                 pfLog('AUTO cap adjusted after calibration',`#${opts.targetDgmid}: ${pfFmt(opts.targetCap)} -> ${pfFmt(calibration.cap)}`);
@@ -5902,7 +5992,7 @@ const reusedAutoCalibration=!!(opts.autoSequence && opts.targetDgmid!=null &&
                 if(x.existing>=x.cap){pfStats.capped++;pfUpdate();continue}
                 pfTarget=`#${i+1}/${plan.length} ${x.mob.name} — ${pfFmt(x.existing)}/${pfFmt(x.cap)}`;pfUpdate();
                 const r=await pfAttack(x),final=await pfDamage(x.mob);
-                if(final>=x.cap){pfStats.capped++;showStatusPanel(`✅ ${x.mob.name}: ${pfFmt(final)}/${pfFmt(x.cap)} | ${pfStats.capped}/${pfStats.total} capped`,'#4caf50')}
+                if(final>=x.cap||r==='ok'){pfStats.capped++;showStatusPanel(`✅ ${x.mob.name}: ${pfFmt(final)}/${pfFmt(x.cap)} | ${pfStats.capped}/${pfStats.total} capped`,'#4caf50')}
                 else if(r==='dead'){pfStats.deadEarly++;showStatusPanel(`💀 ${x.mob.name} died early at ${pfFmt(final)}/${pfFmt(x.cap)} | continuing`,'#fbc02d')}
                 else if(r==='unreachable'){pfStats.deadEarly++;pfLog('AUTO skipped unreachable',`${x.mob.name} #${x.mob.dgmid}: damage ${pfFmt(final)} / tier ${pfFmt(x.cap)}; no overkill`);showStatusPanel(`⏭️ ${x.mob.name}: no attainable loot tier; next mob`,'#fbc02d')}
                 else if(r==='join'){pfStats.joinFail++;showStatusPanel(`⚠️ ${x.mob.name}: could not join | continuing`,'#fbc02d')}
@@ -5915,7 +6005,7 @@ const reusedAutoCalibration=!!(opts.autoSequence && opts.targetDgmid!=null &&
             pfLastRun=`Last ${label}: capped ${pfStats.capped}/${pfStats.total} | dead ${pfStats.deadEarly} | err ${pfStats.errors+pfStats.joinFail} | hits ${pfStats.hits} | FB ${pfStats.fireballs||0} | LSP ${pfPots} | MPpot ${pfManaPots} | heals ${pfHeals}`;
             pfLog('Priority run ended',pfLastRun);
             if(opts.autoSequence && opts.targetDgmid!=null){
-                pfAutoCalibrationSave(id,!reusedAutoCalibration);
+                pfAutoCalibrationSave(id,!reusedAutoCalibration&&calibration.reason!=='finisher');
             }
             if(fatalStop){
                 pfRunError=`Priority stopped on ${fatalStop}`;
@@ -6088,7 +6178,8 @@ const reusedAutoCalibration=!!(opts.autoSequence && opts.targetDgmid!=null &&
     window.dmSetShadowBoss=e=>{
         e?.stopPropagation();
         const v=e.target.value;
-        if(v!=='off'){try{localStorage.setItem('dagorath_sb_boss_cap',SB_BOSS_CAPS[v]?v:'7B')}catch{}}
+        // 5.1.4.2: a new target checks a dungeon already marked complete again (damage done is re-read).
+        if(v!=='off'){try{localStorage.setItem('dagorath_sb_boss_cap',SB_BOSS_CAPS[v]?v:'7B');localStorage.removeItem(PF_AUTO_COMPLETE_KEY)}catch{}}
         window.pfSetFinalBoss({stopPropagation(){},target:{checked:v!=='off'}});
         document.querySelectorAll('.priority-final-boss-cap').forEach(x=>x.value=v);
     };
@@ -6143,7 +6234,7 @@ const reusedAutoCalibration=!!(opts.autoSequence && opts.targetDgmid!=null &&
         });
     }
 
-    async function gribbleUseAutoFsp(state){
+    async function gribbleUseAutoFsp(state,cost=GRIBBLE_SKILL.cost){
         if(!state||!pfRunLeaseOwned())return false;
         const led=pfLedger(gribbleCurrentInst);
         const priorityPool=state.pool==='priority';
@@ -6157,11 +6248,11 @@ const reusedAutoCalibration=!!(opts.autoSequence && opts.targetDgmid!=null &&
             pfInst=gribbleCurrentInst;
             if(!(await pfRefreshSta(true))){pfLog('Gribble SAFETY STOP','Stamina cannot be verified before corpse/LSP');return false;}
             state.currentSta=pfSta;
-            if((pfSta||0)>=GRIBBLE_SKILL.cost)return true;
+            if((pfSta||0)>=cost)return true;
             if(await pfTryCorpseLevelBeforeFsp()){
                 if(!(await pfRefreshSta(true)))return false;
                 state.currentSta=pfSta;
-                if((pfSta||0)>=GRIBBLE_SKILL.cost){
+                if((pfSta||0)>=cost){
                     pfLog('Gribble corpse refill',`instance #${gribbleCurrentInst} | All dungeons -> Waves | stamina ${pfSta}/${pfMaxSta} | LSP preserved ${state.used}/${state.max}`);
                     return true;
                 }
@@ -6186,14 +6277,14 @@ const reusedAutoCalibration=!!(opts.autoSequence && opts.targetDgmid!=null &&
                 pfLog('Gribble LSP state reconciled',`transient counter ${state.used}/${state.max} -> persistent verified ${verifiedUsed}/${state.max}`);
                 state.used=verifiedUsed;
             }
-            if((pfSta||0)>=GRIBBLE_SKILL.cost){state.currentSta=pfSta;return true;}
+            if((pfSta||0)>=cost){state.currentSta=pfSta;return true;}
             if(state.used>=state.max){
                 pfLog('Gribble stamina stop',`verified LSP limit ${state.used}/${state.max} reached | inventory ${pfLargePotsAvail==null?'?':pfLargePotsAvail}`);
                 return false;
             }
         }
         if(!(await pfRefreshSta(true))){pfLog('Gribble SAFETY STOP','Stamina verification failed immediately before LSP');return false;}
-        if(pfSta>=GRIBBLE_SKILL.cost){state.currentSta=pfSta;return true;}
+        if(pfSta>=cost){state.currentSta=pfSta;return true;}
         if(!(await pfConsumeFspVerified(priorityPool?'Priority LSP':'Gribble LSP')))return false;
         state.used++;
         if(priorityPool){
@@ -6232,6 +6323,7 @@ const reusedAutoCalibration=!!(opts.autoSequence && opts.targetDgmid!=null &&
             return 'join';
         }
         let currentTotal = await fetchBossDamage(mob.instanceId, mob.dgmid);
+        let liveHp=null,rivals=false; // 5.1.4.3
         if (currentTotal >= cap) return true;
         if(collectionMode){
             const fresh=await pfCollectionReadCurrentMob(mob);
@@ -6239,6 +6331,7 @@ const reusedAutoCalibration=!!(opts.autoSequence && opts.targetDgmid!=null &&
                 pfLog('AUTO Gribble no-overkill skip',`${mob.name} #${mob.dgmid}: ${pfFmt(currentTotal)} personal dmg + ${pfFmt(fresh?.currentHp||0)} HP cannot reach ${pfFmt(cap)}; no LSP/attack`);
                 return'unreachable';
             }
+            liveHp=pfCollectionStrictHp(fresh);
         }
         // A new run or an externally restored session can start with stale pfSta.
         if(!(await pfRefreshSta(true))){
@@ -6292,7 +6385,25 @@ const reusedAutoCalibration=!!(opts.autoSequence && opts.targetDgmid!=null &&
                 }
             }
 
-            const skill=gribbleChooseAttack(cap-currentTotal,pfSta||0);
+            // 5.1.4.3: same finisher as the other mobs.
+            let finisher=null;
+            if(collectionMode&&liveHp!==null&&cap-currentTotal>liveHp){
+                const plan=dmFinisherPlan(mob,cap-currentTotal,liveHp,rivals);
+                if(!plan)return'unreachable';
+                if((pfSta||0)<plan.cost){
+                    if(!autoFspState||!(await gribbleUseAutoFsp(autoFspState,plan.cost))||(pfSta||0)<plan.cost){
+                        pfLog('Finisher skipped',`${mob.name} #${mob.dgmid}: needs ${plan.cost} stamina, have ${pfSta??'?'}`);
+                        return 'unreachable';
+                    }
+                    const again=await pfCollectionReadCurrentMob(mob);
+                    if(!again)return'unreachable';
+                    liveHp=pfCollectionStrictHp(again);
+                    continue;
+                }
+                finisher={id:plan.first.id,cost:plan.first.cost,name:plan.first.label};
+                pfLog('Finisher',`${mob.name} #${mob.dgmid} | ${pfFmt(liveHp)} HP left, ${pfFmt(cap-currentTotal)} missing | ${finisher.name} now, ${plan.cost} stamina in ${plan.swings} swing(s)`);
+            }
+            const skill=finisher||gribbleChooseAttack(cap-currentTotal,pfSta||0);
             if(!skill){
                 pfLog('Gribble SAFETY STOP',`${mob.name} #${mob.dgmid} | no affordable skill with stamina ${pfSta??'?'}`);
                 return 'safety';
@@ -6379,7 +6490,7 @@ const reusedAutoCalibration=!!(opts.autoSequence && opts.targetDgmid!=null &&
                 if(rec>=before)currentTotal=rec;
                 else{pfLog('Gribble SAFETY STOP',`${mob.name} #${mob.dgmid} | damage regressed/unreadable`);return 'safety';}
             }else currentTotal=reported;
-            if(currentTotal>before)gribbleRecordAttack(skill,currentTotal-before);
+            if(currentTotal>before){gribbleRecordAttack(skill,currentTotal-before);dmHitSample(mob.name,skill,currentTotal-before);}
             if(currentTotal<=before){
                 if(++zeroHits>=3){pfLog('Gribble SAFETY STOP',`${mob.name} #${mob.dgmid} | three successful replies without progress`);return 'safety';}
             }else zeroHits=0;
@@ -6393,6 +6504,8 @@ const reusedAutoCalibration=!!(opts.autoSequence && opts.targetDgmid!=null &&
                     if(!live)return'unreachable';
                     hp=pfCollectionStrictHp(live);
                 }
+                if(liveHp!==null&&hp<liveHp-(currentTotal-before)*1.02)rivals=true;
+                liveHp=hp;
                 if(pfCollectionReachableCap(mob,currentTotal,hp,cap,true)<cap){
                     pfLog('AUTO Gribble stop after attack',`${mob.name} #${mob.dgmid}: ${pfFmt(currentTotal)} damage + ${pfFmt(hp)} HP < ${pfFmt(cap)}; preserving remaining stamina/LSP`);
                     return'unreachable';
@@ -6487,7 +6600,7 @@ const reusedAutoCalibration=!!(opts.autoSequence && opts.targetDgmid!=null &&
 definitive.add(key);runDead++;progressed=true;
                         }else if(res==='unreachable'){
                             definitive.add(key);progressed=true;
-                            pfLog('Gribble collection skipped',`${t.name} #${key}: 10M loot mathematically unreachable without overkill`);
+                            pfLog('Gribble collection skipped',`${t.name} #${key}: loot target out of reach, also with a finisher`);
                         }else if(res==='health'){
                             healthFailed=true;break outer;
                         }else if(res==='join'){
@@ -6598,10 +6711,14 @@ definitive.add(key);runDead++;progressed=true;
     }
     // Independent wait, but shares the existing delayed retry slot. This is
     // NOT a stamina shortage: other players may need to kill the normal mobs.
+    // 5.1.4.2: with no automatic Castle / Cube PvE there is nothing to let go first, so the boss
+    // doesn't sit out the 45 s "after Castle" delay or the 15 s start-up grace of every page load.
+    function pfBossGoesLast(){return castleWantJoin()||castleWantAttack()||polyPveWantJoin()||polyPveWantAttack();}
+    function pfBossReadyAt(nextAt){return pfBossGoesLast()?Math.max(Number(nextAt)||0,PF_BOOT_GRACE_UNTIL):Number(nextAt)||0;}
     function pfWaitShadowBoss(instanceId,reason){
         const id=String(instanceId),previous=pfGetResourceRetry();
         const attempts=previous?.id===id&&previous.stage===3?previous.attempts+1:1;
-        const delay=PF_AUTO_RESOURCE_RETRY_DELAYS[Math.min(attempts-1,PF_AUTO_RESOURCE_RETRY_DELAYS.length-1)];
+        const delay=30000; // 5.1.4.2: was 30 s, 60 s, then 120 s
         const row={id,stage:3,kind:'boss-gate-wait',attempts,nextAt:Date.now()+delay,reason:String(reason),at:Date.now()};
         try{localStorage.setItem(PF_AUTO_RESOURCE_RETRY_KEY,JSON.stringify(row))}catch{}
         pfLog('AUTO Shadowbridge boss waiting',`#${id}: ${reason} | retry in ${Math.ceil(delay/1000)}s`);
@@ -6648,6 +6765,11 @@ definitive.add(key);runDead++;progressed=true;
             pfLog('AUTO Shadowbridge boss start',`#${id} | ${boss.name} #${boss.dgmid} | damage ${pfFmt(existing)}/${pfFmt(BOSS_CAP)} | live HP ${pfFmt(hp)} | stamina ${pfSta}`);
             showStatusPanel(`👑 Shadowbridge #${id}: ${boss.name} → ${pfFmt(BOSS_CAP)} personal damage`,'#7e57c2');
             if(!pfShadowBossEnabled())return {status:'disabled',reason:'final boss OFF'};
+            // 5.1.4.2: top up BEFORE joining (normal mobs already do). A join refused at 0 stamina
+            // counted as an error and was repeated every 2 minutes without ever using a potion.
+            if(pfSta<1&&!(await pfEnsure(1)))return pfShadowBossEnabled()
+                ?{status:'resource',reason:`no stamina; Large potions ${pfPots}/${pfCfg.maxPots} used for this dungeon`}
+                :{status:'disabled',reason:'final boss OFF'};
             const calibration=await pfCalibrate(boss,BOSS_CAP,true);
             if(!pfShadowBossEnabled()||calibration.reason==='disabled')return {status:'disabled',reason:'final boss OFF'};
             if(!calibration.ok){
@@ -6732,7 +6854,10 @@ definitive.add(key);runDead++;progressed=true;
     let pfForceRun=false,pfUserStopSeq=false;
     async function pfRunAutoSequence(instanceId){
         if(pfAutoBusy||pfActive||gribbleActive||pfPriorityRunning||gribbleRunning||castleBusy||polyPveBusy)return false;
-        if(!pfForceRun&&await dmAfBlocksAutoRun(`Shadowbridge #${instanceId}`))return false;
+        if(!pfForceRun&&await dmAfBlocksAutoRun(`Shadowbridge #${instanceId}`)){
+            pfUiSet('stopped',instanceId,1,'the game\'s Auto Farm is ON and "Game AF" says Leave on'); // 5.1.4.2: was only in the LOG
+            return false;
+        }
         if(pfAutoBusy||pfActive||gribbleActive||pfPriorityRunning||gribbleRunning||castleBusy||polyPveBusy)return false;
         pfClearShadowPreempt(instanceId,'AUTO sequence entering mutation ownership');
         if(!pfAcquireRunLease(`AUTO Shadowbridge #${instanceId}`))return false;
@@ -6764,7 +6889,7 @@ definitive.add(key);runDead++;progressed=true;
             // Do not return to an already processed mob in this pass; on a future
             // resource-retry pass, persistent damage caps are checked again.
             const processed=new Set();
-            let count=0;
+            let count=0,failedInRow=0;
             if(!bossGateResume) while(true){
                 if(pfUserStopSeq){pfUiSet('stopped',instanceId,2,'Stopped by you');return false;}
                 if(!pfCfg.autoOpen&&!pfForceRun){pfUiSet('stopped',instanceId,2,'AUTO disabled');return false;}
@@ -6793,7 +6918,7 @@ definitive.add(key);runDead++;progressed=true;
                     const attainable=pfCollectionReachableCap(x.mob,existing,hp,x.cap,!!x.gribble);
                     if(!attainable||attainable<=existing){
                         processed.add(String(x.mob.dgmid));
-                        pfLog('AUTO loot impossible (no overkill)',`${x.mob.name} #${x.mob.dgmid} | personal ${pfFmt(existing)} + live HP ${pfFmt(hp)} < next useful threshold; target ${pfFmt(x.cap)} | skipped without stamina`);
+                        pfLog('AUTO loot impossible (also with a finisher)',`${x.mob.name} #${x.mob.dgmid} | personal ${pfFmt(existing)} + live HP ${pfFmt(hp)} < next useful threshold; target ${pfFmt(x.cap)} | skipped without stamina`);
                         continue;
                     }
                     if(attainable<x.cap){
@@ -6816,7 +6941,7 @@ definitive.add(key);runDead++;progressed=true;
                 const canReach=pfCollectionReachableCap(fresh,currentDamage,hp,target.cap,!!target.gribble);
                 if(!canReach||canReach<=currentDamage){
                     processed.add(key);
-                    pfLog('AUTO HP preflight skip',`${m.name} #${key} | damage ${pfFmt(currentDamage)} + HP ${pfFmt(hp)} cannot reach next loot tier (cap ${pfFmt(target.cap)})`);
+                    pfLog('AUTO HP preflight skip',`${m.name} #${key} | damage ${pfFmt(currentDamage)} + HP ${pfFmt(hp)} cannot reach next loot tier, also with a finisher (cap ${pfFmt(target.cap)})`);
                     continue;
                 }
                 if(canReach<target.cap){
@@ -6874,10 +6999,14 @@ definitive.add(key);runDead++;progressed=true;
                             pfRecordResourceRetry(id,2,`${m.name} #${key}: stamina/resources unavailable`);
                             return true;
                         }
-                        throw Error(`Collection target ${m.name} failed: ${res.error||'unknown error'}`);
+                        // 5.1.4.3: one mob that can't be joined / hit is left for the next pass; three in a row is a real problem.
+                        if(++failedInRow>=3||/HP\/heal|on health/i.test(res.error||''))throw Error(`Collection target ${m.name} failed: ${res.error||'unknown error'}`);
+                        pfLog('AUTO target skipped',`${m.name} #${key}: ${res.error||'unknown error'}`);
+                        processed.add(key);
+                        continue;
                     }
                 }
-                processed.add(key);
+                processed.add(key);failedInRow=0;
             }
 
             // Collection caps are NOT dungeon completion. The final boss is
@@ -6895,7 +7024,7 @@ definitive.add(key);runDead++;progressed=true;
                 // The final boss has enormous HP. Never reserve the high-priority
                 // Shadowbridge slot for it: defer until Wave, PvP, Cube and Castle
                 // have all had their chance to run. The phase remains resumable.
-                pfDeferShadowBoss(id,'boss verified unlocked; final priority after Castle',45000);
+                pfDeferShadowBoss(id,'boss verified unlocked; final priority after Castle',pfBossGoesLast()?45000:1000);
                 return true;
             }
             const bossResult={status:'done',reason:gate.reason};
@@ -6969,7 +7098,7 @@ definitive.add(key);runDead++;progressed=true;
                 }
                 // A re-enabled boss still observes any legitimate stage-3 retry.
                 const next=resourceRetry?.id===id&&Number(resourceRetry.stage)===3?Number(resourceRetry.nextAt||0):0;
-                if(Date.now()>=Math.max(next,PF_BOOT_GRACE_UNTIL))await pfRunLastPriorityShadowBoss(id);
+                if(Date.now()>=pfBossReadyAt(next))await pfRunLastPriorityShadowBoss(id);
                 return;
             }
 
@@ -6990,7 +7119,7 @@ definitive.add(key);runDead++;progressed=true;
                 pfClearShadowPreempt(id,'final boss is lowest priority');
                 pfPublishShadowReady(id,false);
                 pfAutoArmed=true;pfUpdate();
-                if(Date.now()>=Math.max(Number(resourceRetry.nextAt||0),PF_BOOT_GRACE_UNTIL))await pfRunLastPriorityShadowBoss(id);
+                if(Date.now()>=pfBossReadyAt(resourceRetry.nextAt))await pfRunLastPriorityShadowBoss(id);
                 return;
             }
             const startupRest=retry?.id===id && (retry.attempts>=PF_AUTO_RETRY_LIMIT||Date.now()<Number(retry.nextAt||0));
