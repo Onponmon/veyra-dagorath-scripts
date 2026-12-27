@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Dagorath-Dungeon + Gribble Farmer + Auto-Join Cube + Auto Shadow Army Progression
 // @namespace    urn:dagorath:local
-// @version      5.1.4.3
+// @version      5.1.4.5
 // @updateURL    https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-dungeon.user.js
 // @downloadURL  https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-dungeon.user.js
 // @description  Cooperative AUTO order: Shadowbridge collection > Wave mini-bosses > Solo PvP > Cube PvE > Castle > optional Shadowbridge final 7B. No waiting lock. Large Stamina Potions only; corpses first.
@@ -46,6 +46,11 @@
 // @run-at       document-end
 // @noframes
 // ==/UserScript==
+// 5.1.4.5 (2026-12-27, not by Dagorath): the ⚙️ DMG tab is now ⚙️ Settings, marked "5.1.4.5": per dungeon its settings and its
+//   monsters together, also when no dungeon is open. Changes save at once and reach other open tabs. The Large pots limit is
+//   no longer lowered to the number of potions owned at that moment.
+// 5.1.4.4 (2026-12-27, not by Dagorath): Dragon Realm Wilderness loot counts as wave loot for the level-up refill, marked "5.1.4.4";
+//   EXP per damage and the EXP cap are read from one battle page per monster type.
 // 5.1.4.3 (2026-12-26, not by Dagorath): finisher for Shadowbridge mobs and Gribble, marked "5.1.4.3": damage beyond a mob's
 //   last HP counts for loot, so a mob with too little HP left gets one big enough last swing instead of being skipped.
 //   Options A and C no longer stop at Gribble; one mob that can't be joined no longer stops the run.
@@ -1003,7 +1008,7 @@
         const ck=dmCanon(name);
         if(!dis.has(k)&&![...dis].some(x=>dmDupKey(x)===dk||dmCanon(x)===ck))return false;
         const tag=`${where}|${k}`;
-        if(!dmDisabledLogged.has(tag)){dmDisabledLogged.add(tag);try{pfLog('Monster inactive – skipped',`${name}${where?` (${where})`:''} – unticked in ⚙️ DMG`)}catch{}}
+        if(!dmDisabledLogged.has(tag)){dmDisabledLogged.add(tag);try{pfLog('Monster inactive – skipped',`${name}${where?` (${where})`:''} – unticked in ⚙️ Settings`)}catch{}}
         return true;
     }
     // v4.10.88: full roster with DEFAULT targets (Neil, 2026-12-09). A ticked monster whose
@@ -1114,6 +1119,36 @@
             localStorage.setItem(DM_SEEN_MONSTERS_KEY,JSON.stringify(dmSeenCache));
         }catch{}
     }
+    // 5.1.4.5: ⚙️ Settings tab. The same setting can be on screen twice (this tab and the dungeon's row) and in other
+    // browser tabs; every copy is filled from the saved values here.
+    const DM_SET_OPEN_KEY='dagorath_dm_settings_open_v1',dmDefCells=new Map();
+    function dmSetOpen(){try{const x=JSON.parse(localStorage.getItem(DM_SET_OPEN_KEY)||'{}');return x&&typeof x==='object'?x:{}}catch{return{}}}
+    function dmSyncControls(){
+        const get={dmSetAfMode:()=>dmAfMode(),dmSetGribbleCap:()=>dmGribbleLabel(),castleSetDamageCap:()=>castleDamageCapLabel(castleCfg.damageCap)};
+        for(const [pre,cfg] of [['castle',castleCfg],['polyPve',polyPveCfg]])
+            for(const [fn,key] of [['AutoJoin','autoJoin'],['AutoAttack','autoAttack'],['UseLarge','useLarge'],['MaxLarge','maxLarge'],['AutoReset','autoResetPots'],['Heal','autoHealMode'],['MaxHealth','maxHealth']])get[pre+'Set'+fn]=()=>cfg[key];
+        for(const [fn,val] of Object.entries(get))document.querySelectorAll(`#Dungeon-dropdown-content [onchange="window.${fn}(event)"],#Dungeon-dropdown-content [onclick="window.${fn}(event)"]`).forEach(e=>{
+            if(e.type==='checkbox')e.checked=!!val();else if(document.activeElement!==e||e.tagName==='SELECT')e.value=String(val());
+        });
+        document.querySelectorAll('#dm-dmg-body [data-dm-def]').forEach(e=>{const f=dmDefCells.get(e.dataset.dmDef);if(f)e.textContent=f();});
+    }
+    // Any settings change in the window: fill the other copy once the setter has run.
+    for(const type of ['change','click'])document.addEventListener(type,e=>{
+        if(e.target?.closest?.('#Dungeon-dropdown-content')&&/^window\.\w+Set/.test(e.target.getAttribute('on'+type)||''))setTimeout(dmSyncControls,0);
+    },true);
+    // Another browser tab changed a setting: take it over (each tab used to keep what it loaded with).
+    // finalBossEnabled and the Castle damageCap have their own listeners.
+    window.addEventListener('storage',e=>{
+        const cfg=e.key===PF_KEY?pfCfg:e.key===CASTLE_CFG_KEY?castleCfg:e.key===POLY_PVE_CFG_KEY?polyPveCfg:null;
+        if(e.key==='dagorath_gribble_cap')gribbleCap=dmGribbleCap();
+        else if(!cfg&&e.key!==DM_AF_MODE_KEY)return;
+        if(cfg)try{
+            const x=JSON.parse(e.newValue||'null');if(!x)return;
+            for(const k of Object.keys(cfg))if(!['finalBossEnabled','damageCap'].includes(k)&&typeof x[k]===typeof cfg[k])cfg[k]=x[k];
+            if(cfg===pfCfg&&!pfAutoBusy)pfAutoArmed=pfCfg.autoOpen;
+        }catch{return}
+        pfUpdate();dmSyncControls();
+    });
     function dmRenderDmgSettings(){
         const el=document.getElementById('dm-dmg-body');if(!el)return;
         const caps=dmLoadCustomCaps(),disabled=dmLoadDisabled(),seenRaw=dmLoadSeen(),atk=dmLoadAttacks();dmSeenCache=null;
@@ -1141,32 +1176,90 @@
         const knownOrd=x=>seen[x]?.ord??999;
         const place=r=>r.loc>0?dmRoomRank(r.loc)*1000+(Number(r.pos)||0):r.dloc>0?dmRoomRank(r.dloc)*1000+500:99999;
         const rows=Object.entries(seen).sort((a,b)=>(order[a[1].family]??9)-(order[b[1].family]??9)||place(a[1])-place(b[1])||knownOrd(a[0])-knownOrd(b[0])||a[1].name.localeCompare(b[1].name));
-        const defLabel=(k,r)=>/grixkar/i.test(r.name)?`${dmShadowBossLabel()} (Boss setting)`:pfNorm(r.name)===PF_GRIBBLE||k===dmNormName('Gribble Junk-Magus')?`${dmGribbleLabel()} (Gribble setting)`:r.def>0?castleDamageCapLabel(r.def):r.game>0?`${castleDamageCapLabel(r.game)} (game)`:'game req';
+        const defLabel=(k,r)=>/grixkar/i.test(r.name)?`${dmShadowBossLabel()} (Boss setting)`:pfNorm(r.name)===PF_GRIBBLE||k===dmNormName('Gribble Junk-Magus')?`${dmGribbleLabel()} (Gribble setting)`:r.family==='castle'&&castleCfg.damageCap>0?`${castleDamageCapLabel(castleCfg.damageCap)} (Castle setting)`:r.def>0?castleDamageCapLabel(r.def):r.game>0?`${castleDamageCapLabel(r.game)} (game)`:'game req';
         // v4.10.89: room sub-headings inside each dungeon (Cube: 3 nodes, then the boss room).
         const BOSS_ROOMS=new Set([5,10,14]);
         const roomOf=r=>Number(r.loc||r.dloc)||0;
         const roomLabel=r=>{const l=roomOf(r);return l?`${LOC_NAMES[l]||('Room '+l)}${BOSS_ROOMS.has(l)?' · boss':''}`:'Other';};
-        const fam=f=>f==='shadowbridge'?'🌉 Shadowbridge':f==='castle'?'🏰 Castle':f==='cube'?'🧊 Cube PvE':'❔';
         const esc=t=>String(t).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');
-        el.innerHTML=`<div style="color:#bbb;font-size:11px;margin-bottom:8px;line-height:1.4;">Personal damage target per monster. Blank = <b>AUTO</b>: uses the Default column (treat amount for treat mobs). Accepts 500M, 2.5B, 5,000,000. <b>Untick</b> a monster to make it inactive: the script will never join or hit it (applies instantly).</div>`
-        +(rows.length?`<table style="width:100%;border-collapse:collapse;font-size:11px;"><thead><tr style="color:#777;text-align:left;"><th style="padding:4px;" title="Ticked = active. Unticked = the script never joins or hits it.">Active</th><th style="padding:4px;">Monster</th><th>Dungeon</th><th title="Used when the box says AUTO">Default</th><th title="Largest attack the script may use on this monster. It still picks the biggest one that fits the remaining gap (no overkill). AUTO = script decides.">Max attack</th><th>Your target</th></tr></thead><tbody>`
-        +rows.map(([k,r],i)=>(i===0||rows[i-1][1].family!==r.family?`<tr><td colspan="6" style="padding:8px 4px 2px;color:#FFD369;font-weight:800;">${fam(r.family)}</td></tr>`:'')
-            +(i===0||rows[i-1][1].family!==r.family||roomOf(rows[i-1][1])!==roomOf(r)?`<tr><td colspan="6" style="padding:5px 4px 1px 14px;color:#9fa8da;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;">${esc(roomLabel(r))}</td></tr>`:'')+`<tr style="border-top:1px solid #222;${disabled.has(k)?'opacity:.45;':''}"><td style="padding:4px;text-align:center;"><input type="checkbox" data-dm-active="${esc(k)}" ${disabled.has(k)?'':'checked'} onclick="event.stopPropagation()" style="cursor:pointer;"></td><td style="padding:4px;color:#eee;">${esc(r.name)}</td><td style="color:#999;">${fam(r.family)}</td><td style="color:#999;">${esc(defLabel(k,r))}</td><td><select data-dm-attack="${esc(k)}" onclick="event.stopPropagation()" style="background:#171722;color:${atk[k]&&atk[k]!=='AUTO'?'#FFD369':'#bbb'};border:1px solid #444;border-radius:4px;padding:2px;font-size:11px;">${['AUTO',...DM_ATTACK_TYPES.map(t=>t.k)].map(v=>`<option value="${v}" ${(atk[k]||'AUTO')===v?'selected':''}>${v==='AUTO'?'AUTO':DM_ATTACK_TYPES.find(t=>t.k===v).label+' /'+DM_ATTACK_TYPES.find(t=>t.k===v).cost}</option>`).join('')}</select></td>
-            <td><input data-dm-cap="${esc(k)}" value="${caps[k]?castleDamageCapLabel(caps[k]):''}" placeholder="AUTO" style="width:80px;background:#171722;color:#fff;border:1px solid #555;border-radius:4px;padding:3px;" onclick="event.stopPropagation()"></td></tr>`).join('')
-        +`</tbody></table>`:`<div style="color:#666;padding:20px;text-align:center;">No dungeon monsters seen yet. Run a dungeon once and they'll appear here.</div>`)
-        +`<div style="margin-top:10px;display:flex;gap:8px;justify-content:center;"><button id="dm-dmg-save" style="background:#2e7d32;color:#fff;border:none;border-radius:4px;padding:5px 12px;font-weight:bold;cursor:pointer;">💾 Save</button><button id="dm-dmg-clear" style="background:#333;color:#bbb;border:1px solid #555;border-radius:4px;padding:5px 12px;cursor:pointer;">Reset all to AUTO</button><button id="dm-dmg-all-on" style="background:#333;color:#bbb;border:1px solid #555;border-radius:4px;padding:5px 12px;cursor:pointer;">☑ All active</button><span id="dm-dmg-msg" style="color:#66bb6a;font-size:11px;align-self:center;"></span></div>`;
-        el.querySelector('#dm-dmg-save')?.addEventListener('click',e=>{
-            e.stopPropagation();
-            const next={},bad=[];
-            el.querySelectorAll('input[data-dm-cap]').forEach(inp=>{
-                const raw=inp.value.trim();if(!raw)return;
-                const v=castleParseDamageCap(raw);
-                if(v>0)next[inp.dataset.dmCap]=v;else{bad.push(raw);inp.style.borderColor='#e53935';}
-            });
-            try{localStorage.setItem(DM_CUSTOM_CAPS_KEY,JSON.stringify(next))}catch{}
-            pfLog('Damage targets saved',Object.entries(next).map(([k,v])=>`${k}=${castleDamageCapLabel(v)}`).join(', ')||'all AUTO');
-            el.querySelector('#dm-dmg-msg').textContent=bad.length?`⚠️ Not understood: ${bad.join(', ')}`:'✅ Saved, applies from the next hit';
-        });
+        // 5.1.4.5: one block per dungeon: its settings, then its monsters.
+        dmDefCells.clear();
+        const box='background:#171722;color:#fff;border:1px solid #555;border-radius:4px;padding:3px;font-size:11px;';
+        const table=list=>list.length?`<table><thead><tr><th title="Ticked = active. Unticked = the script never joins or hits it.">Active</th><th>Monster</th><th title="Used when the box says AUTO">Default</th><th title="Largest attack the script may use on this monster. It still picks the biggest one that fits the remaining gap (no overkill). AUTO = script decides.">Max attack</th><th title="Your damage target. Blank = AUTO (the Default column). Accepts 500M, 2.5B, 5,000,000.">Your target</th></tr></thead><tbody>`
+            +list.map(([k,r],i)=>{
+                dmDefCells.set(k,()=>defLabel(k,r));
+                return (i===0||roomOf(list[i-1][1])!==roomOf(r)?`<tr><td colspan="5" class="dm-set-room">${esc(roomLabel(r))}</td></tr>`:'')
+                +`<tr style="${disabled.has(k)?'opacity:.45;':''}"><td style="text-align:center;"><input type="checkbox" data-dm-active="${esc(k)}" ${disabled.has(k)?'':'checked'} style="cursor:pointer;"></td><td style="color:#eee;">${esc(r.name)}</td><td data-dm-def="${esc(k)}" style="color:#999;">${esc(defLabel(k,r))}</td><td><select data-dm-attack="${esc(k)}" style="${box}color:${atk[k]&&atk[k]!=='AUTO'?'#FFD369':'#bbb'};">${['AUTO',...DM_ATTACK_TYPES.map(t=>t.k)].map(v=>`<option value="${v}" ${(atk[k]||'AUTO')===v?'selected':''}>${v==='AUTO'?'AUTO':DM_ATTACK_TYPES.find(t=>t.k===v).label+' /'+DM_ATTACK_TYPES.find(t=>t.k===v).cost}</option>`).join('')}</select></td><td>${capBox(k)}</td></tr>`;
+            }).join('')+'</tbody></table>':'<div style="color:#666;padding:8px;">No monsters seen yet.</div>';
+        const capBox=(k,attr='data-dm-cap')=>`<input ${attr}="${esc(k)}" value="${caps[k]?castleDamageCapLabel(caps[k]):''}" placeholder="AUTO" style="${box}width:76px;">`;
+        const row=(label,html)=>`<div class="dm-set-row"><b>${label}</b><div>${html}</div></div>`;
+        const tick=(fn,label,tip,cls='',ev='onchange')=>`<label title="${tip}"><input type="checkbox" class="${cls}" ${ev}="window.${fn}(event)"> ${label}</label>`;
+        const num=(fn,label,tip,after='',cls='')=>`<label title="${tip}">${label} <input type="number" min="0" class="${cls}" onchange="window.${fn}(event)" style="${box}width:52px;">${after}</label>`;
+        const pick=(fn,label,tip,opts,cls='')=>`<label title="${tip}">${label} <select class="${cls}" onchange="window.${fn}(event)" style="${box}">${opts.map(([v,t])=>`<option value="${v}">${t}</option>`).join('')}</select></label>`;
+        const HEAL=[['off','OFF'],['dead','Dead only'],['10','≤10%'],['25','≤25%']];
+        const large=pre=>tick(pre+'SetUseLarge','Use Large potions','Current stamina is always spent first.')+num(pre+'SetMaxLarge','up to','Large Stamina Potions one dungeon may use.',' per dungeon')
+            +tick(pre+'SetAutoReset','Auto-reset','When the limit is reached, start counting again instead of stopping. Leave off for a hard limit.','','onclick');
+        const heal=pre=>pick(pre+'SetHeal','Heal','When to use a Health Potion.',HEAL)+num(pre+'SetMaxHealth','Health Potions up to','Health Potions one dungeon may use (at most 100).');
+        const bossKey=(f,loc)=>rows.find(([,r])=>r.family===f&&roomOf(r)===loc);
+        const bossRow=(f,loc)=>{const x=bossKey(f,loc);return x?row('Boss damage',`<label title="Same as the boss's target in the list. Blank = AUTO.">${esc(x[1].name)} ${capBox(x[0],'data-dm-boss-cap')}</label><span class="dm-set-note">AUTO = <span data-dm-def="${esc(x[0])}"></span></span>`):'';};
+        const sections=[
+            ['shadowbridge','🌉 Shadowbridge Warrens','#b39ddb',
+                row('Attack style',pick('pfSetStrategy','','What to farm in each Shadowbridge.',[['AUTO','AUTO — Gribble only'],['A','A — Cheapest treats + Gribble'],['C','B — Treats + potions + Gribble'],['D','C — Full loot, every mob + Gribble']],'priority-strategy')
+                    +pick('dmSetGribbleCap','Gribble','Gribble always drops a Full Stamina Potion at 1M; 10M also gives a large treat.',[['10M','10M'],['1M','1M']],'dm-gribble-cap')
+                    +tick('pfSetAutoOpen','Start by itself','Farm new Shadowbridge dungeons automatically when they open (Auto in the Mobs tab).','priority-autoopen')
+                    +'<div class="priority-strategy-help dm-set-note" style="flex-basis:100%;"></div>')
+                +row('Stamina potions',num('pfSetPots','Large potions up to','Large Stamina Potions one dungeon may use. Current stamina is always spent first. 0 = none.',' per dungeon','priority-pots'))
+                +row('Healing, mana',pick('pfSetAutoHealMode','Heal','When to use a Health Potion.',HEAL,'priority-autoheal-mode')
+                    +tick('pfSetFireball','Fireball (mage)','Mage only: use Fireball on 10M+ targets when stamina and mana allow.','priority-fireball')
+                    +num('pfSetManaPots','Mana Potions up to','Mage only: Mana Potions one dungeon may use for Fireball. 0 = natural mana only.','','priority-manapots'))
+                +row('Boss damage',pick('dmSetShadowBoss','Prince Grixkar','After rooms 1-4 are cleared, hit the boss up to this damage. Off = skip him.',[['off','Off'],['2B','2B'],['3B','3B'],['7B','7B']],'priority-final-boss-cap')
+                    +'<span class="dm-set-note">For another amount, type a target in his row below.</span>')],
+            ['cube','🧊 Polyhedral (Cube)','#80cbc4',
+                row('Attack style',tick('polyPveSetAutoJoin','Auto Join PvE','Join every living monster in the open PvE phase.')+tick('polyPveSetAutoAttack','Auto Attack PvE','Attack joined monsters up to their target.')
+                    +'<span class="dm-set-note">PvP and Shadow Army are switched per dungeon, in the Mobs tab.</span>')
+                +row('Stamina potions',large('polyPve'))+row('Healing',heal('polyPve'))+bossRow('cube',14)],
+            ['castle','🏰 Castle of the Fallen Prince','#90caf9',
+                row('Attack style',tick('castleSetAutoJoin','Auto Join','Join every living Castle monster.')+tick('castleSetAutoAttack','Auto Attack','Attack joined monsters up to their target.')
+                    +`<label title="One damage target for every Castle monster without its own target below. AUTO = the Default column.">Damage per monster <input type="text" class="castle-damage-cap" maxlength="18" spellcheck="false" onchange="window.castleSetDamageCap(event)" style="${box}width:76px;"></label>`)
+                +row('Stamina potions',large('castle'))+row('Healing',heal('castle'))+bossRow('castle',10)]
+        ];
+        const open=dmSetOpen(),known=new Set(sections.map(x=>x[0])),others=rows.filter(([,r])=>!known.has(r.family));
+        if(others.length)sections.push(['other','❔ Other monsters','#bbb','']);
+        el.innerHTML=`<style>
+#dm-dmg-body{text-align:left}
+#dm-dmg-body details{border:1px solid #333;border-radius:8px;margin-bottom:8px;background:rgba(255,255,255,.02)}
+#dm-dmg-body summary{cursor:pointer;padding:9px 12px;font-size:13px;font-weight:800}
+#dm-dmg-body details>div{padding:0 12px 10px}
+#dm-dmg-body .dm-set-row{display:flex;gap:10px;padding:7px 0;border-top:1px solid #222;align-items:baseline}
+#dm-dmg-body .dm-set-row>b{flex:0 0 104px;color:#ccc;font-size:11px}
+#dm-dmg-body .dm-set-row>div{flex:1;min-width:0;display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;color:#bbb;font-size:11px}
+#dm-dmg-body .dm-set-row label{display:inline-flex;align-items:center;gap:4px}
+#dm-dmg-body .dm-set-row select{max-width:250px}
+#dm-dmg-body .dm-set-note{color:#999;font-size:10px}
+#dm-dmg-body table{font-size:11px;margin-top:4px}
+#dm-dmg-body th,#dm-dmg-body td{padding:4px 5px!important;text-align:left}
+#dm-dmg-body th{color:#888}
+#dm-dmg-body td.dm-set-room{padding-top:8px!important;color:#9fa8da;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.04em}
+@media(max-width:560px){#dm-dmg-body .dm-set-row{display:block}#dm-dmg-body .dm-set-row>b{display:block;margin-bottom:5px}#dm-dmg-body table select{max-width:104px}}
+</style>
+<div style="display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;color:#bbb;margin-bottom:8px;"><span>Used for the next dungeon and any that is open now. Changes save at once.</span>${pick('dmSetAfMode',"Game's Auto Farm",'All dungeons. Leave on: dungeon runs wait while the game\'s Auto Farm runs. Pause: it is switched off right before a dungeon hit and back on 15 s after.',[['leave','Leave on'],['pause','Pause for hits']],'dm-af-mode')}<span id="dm-dmg-msg" role="status" style="color:#66bb6a;"></span></div>`
+        +sections.map(([f,title,color,html])=>`<details data-dm-set="${f}" ${(open[f]??f==='shadowbridge')?'open':''}><summary style="color:${color};">${title}</summary><div>${html}${table(f==='other'?others:rows.filter(([,r])=>r.family===f))}</div></details>`).join('')
+        +`<div style="display:flex;gap:8px;justify-content:center;"><button id="dm-dmg-clear" style="background:#333;color:#bbb;border:1px solid #555;border-radius:4px;padding:5px 12px;cursor:pointer;">Reset all targets to AUTO</button><button id="dm-dmg-all-on" style="background:#333;color:#bbb;border:1px solid #555;border-radius:4px;padding:5px 12px;cursor:pointer;">☑ All monsters active</button></div>`;
+        el.querySelectorAll('details[data-dm-set]').forEach(d=>d.addEventListener('toggle',()=>{try{localStorage.setItem(DM_SET_OPEN_KEY,JSON.stringify({...dmSetOpen(),[d.dataset.dmSet]:d.open}))}catch{}}));
+        el.querySelectorAll('input[data-dm-cap],input[data-dm-boss-cap]').forEach(inp=>inp.addEventListener('change',()=>{
+            const k=inp.dataset.dmCap||inp.dataset.dmBossCap,raw=inp.value.trim(),auto=!raw||/^auto$/i.test(raw),v=auto?0:castleParseDamageCap(raw),msg=el.querySelector('#dm-dmg-msg');
+            inp.style.borderColor=auto||v>0?'#555':'#e53935';
+            if(!auto&&!(v>0)){msg.style.color='#ef5350';msg.textContent=`⚠️ Not understood: ${raw}. Nothing changed.`;return;}
+            // Only this monster changes; every spelling of it goes, so an old one can't come back.
+            const all=dmLoadCustomCaps();
+            for(const x of Object.keys(all))if(x===k||dmCanon(x)===k)delete all[x];
+            if(v>0)all[k]=v;
+            try{localStorage.setItem(DM_CUSTOM_CAPS_KEY,JSON.stringify(all))}catch{}
+            el.querySelectorAll('input[data-dm-cap],input[data-dm-boss-cap]').forEach(x=>{if((x.dataset.dmCap||x.dataset.dmBossCap)===k){x.value=v>0?castleDamageCapLabel(v):'';x.style.borderColor='#555';}});
+            msg.style.color='#66bb6a';msg.textContent=`✅ ${seen[k]?.name||k}: ${v>0?castleDamageCapLabel(v):'AUTO'}`;
+            pfLog('Damage target saved',`${k}=${v>0?castleDamageCapLabel(v):'AUTO'}`);
+        }));
+        pfUpdate();dmSyncControls();
         el.querySelectorAll('select[data-dm-attack]').forEach(sel=>sel.addEventListener('change',e=>{
             e.stopPropagation();
             const all=dmLoadAttacks(),k=sel.dataset.dmAttack;
@@ -2550,8 +2643,23 @@ return /^\d+$/.test(id)&&PF_EVENT115_NORMAL_MOBS.has(name)
         // found here, it is only spendable when the page/card exposes a verified
         // EXP amount or EXP/DMG ratio; otherwise it is preserved conservatively.
         {gate:5,wave:10,expPerDmg:0},
-        {gate:5,wave:11,expPerDmg:0}
+        {gate:5,wave:11,expPerDmg:0},
+        // 5.1.4.4: Dragon Realm Wilderness. Its page shows no EXP, so pfBattleExpPrice reads it per monster type.
+        // optional: if this page can't be read, the other waves still count.
+        {event:13,wave:116,expPerDmg:0,optional:true}
     ];
+    const pfWaveSourceName=x=>x?.event?`event ${x.event} wave ${x.wave}`:`gate ${x?.gate} wave ${x?.wave}`; // 5.1.4.4
+    // 5.1.4.4: EXP per damage and the damage that still gives EXP (monster max HP x EXP cap), or null.
+    async function pfBattleExpPrice(monsterId){
+        const res=await pfCorpseFetchHTMLNoRetry(`${URLS.battle}?id=${encodeURIComponent(monsterId)}`);
+        if(!res.ok)return null;
+        const d=parseDoc(res.html),body=(d.body?.textContent||'').replace(/,/g,'');
+        const ratio=Number((body.match(/EXP\s*\/\s*DMG\s*[:=]?\s*([0-9]*\.?[0-9]+)/i)||[])[1]);
+        const st=d.querySelector('#yourStats[data-maxhp]');
+        const maxHp=Number(String(st?.getAttribute('data-maxhp')||'').replace(/,/g,'')),part=Number(st?.getAttribute('data-capfraction'));
+        if(!(ratio>0)||!(maxHp>0)||!(part>0&&part<=1))return null; // without the cap a big hit would be priced too high
+        return{ratio,cap:Math.ceil(maxHp*part)};
+    }
     const PF_WAVE_BOSS_NAMES = new Set([
         'general skarn the radiant bastion',
         'general vessir the sunfang duelist',
@@ -2631,6 +2739,8 @@ if(card?.dataset?.dead!=='1'||card?.dataset?.eligible!=='1')return false;
             setCookie('show_dead_bosses_only','0');
 
             for(const source of PF_WAVE_CORPSE_SOURCES){
+                const srcName=pfWaveSourceName(source),prices=new Map(); // 5.1.4.4
+                const srcKey=source.event?'event':'gate',srcVal=String(source.event||source.gate);
                 let next=1;
                 const pages=new Set([1]);
 
@@ -2639,15 +2749,15 @@ if(card?.dataset?.dead!=='1'||card?.dataset?.eligible!=='1')return false;
                     pages.delete(page);
 
                     const u=new URL(`${O}/active_wave.php`);
-                    u.searchParams.set('gate',String(source.gate));
+                    u.searchParams.set(srcKey,srcVal);
                     u.searchParams.set('wave',String(source.wave));
                     if(page>1)u.searchParams.set('dead_page',String(page));
                     u.searchParams.set('_pfwavecorpse',String(Date.now()));
 
                     const result=await pfCorpseFetchHTMLNoRetry(u.toString());
                     if(!result.ok){
-                        errors++;
-                        pfLog('Wave corpse scan failed',`gate ${source.gate} wave ${source.wave} page ${page} | ${result.error}`);
+                        if(!source.optional)errors++;
+                        pfLog('Wave corpse scan failed',`${srcName} page ${page} | ${result.error}`);
                         break;
                     }
 
@@ -2659,7 +2769,7 @@ if(card?.dataset?.dead!=='1'||card?.dataset?.eligible!=='1')return false;
                             const link=new URL(a.getAttribute('href'),u.toString());
                             const p=Number(link.searchParams.get('dead_page'));
                             if(link.pathname==='/active_wave.php'
-                                &&link.searchParams.get('gate')===String(source.gate)
+                                &&link.searchParams.get(srcKey)===srcVal
                                 &&link.searchParams.get('wave')===String(source.wave)
                                 &&Number.isInteger(p)&&p>page&&p<=20)pages.add(p);
                         }catch{}
@@ -2670,19 +2780,25 @@ if(card?.dataset?.dead!=='1'||card?.dataset?.eligible!=='1')return false;
                     for(const card of cards){
                         if(!pfIsNormalWaveCorpse(card,source))continue;
                         const monsterId=String(card.dataset.monsterId);
-                        const key=`${source.gate}-${source.wave}:${monsterId}`;
+                        const key=`${srcName}:${monsterId}`;
                         if(seen.has(key))continue;
                         seen.add(key);
 
                         const dmg=Number(String(card.dataset.userdmg||'0').replace(/,/g,''));
                         if(!(dmg>0))continue;
 
-                        const priced=pfWaveCorpseExpEstimate(card,source,dmg);
+                        let priced;
+                        if(source.event){ // 5.1.4.4
+                            const type=pfNorm(card.dataset.name||'');
+                            if(!prices.has(type)){prices.set(type,await pfBattleExpPrice(monsterId));await sleep(120);}
+                            const p=prices.get(type);
+                            priced=p?{exp:Math.min(dmg,p.cap)*p.ratio,proof:`battle page ${p.ratio}, cap ${pfFmt(p.cap)}`}:{exp:0,proof:'unverified'};
+                        }else priced=pfWaveCorpseExpEstimate(card,source,dmg);
                         const estimate=Number(priced.exp)||0;
                         if(!(estimate>0)){
                             pfLog(
                                 'Wave corpse EXP unavailable',
-                                `gate ${source.gate} wave ${source.wave} | ${card.dataset.name||'monster'} #${monsterId} preserved | dead+eligible normal corpse but EXP proof unavailable`
+                                `${srcName} | ${card.dataset.name||'monster'} #${monsterId} preserved | dead+eligible normal corpse but EXP proof unavailable`
                             );
                             continue;
                         }
@@ -2692,6 +2808,7 @@ if(card?.dataset?.dead!=='1'||card?.dataset?.eligible!=='1')return false;
                             name:String(card.dataset.name||'Wave monster'),
                             dmg,
                             gate:source.gate,
+                            event:source.event,
                             wave:source.wave
                         };
                         out.push({source:'wave',exp:estimate,normal,expProof:priced.proof});
@@ -2699,7 +2816,7 @@ if(card?.dataset?.dead!=='1'||card?.dataset?.eligible!=='1')return false;
                         added++;
                     }
 
-                    pfLog('Wave corpse page',`gate ${source.gate} wave ${source.wave} page ${page} | visible ${cards.length} | dynamically eligible priced normal corpses +${added}`);
+                    pfLog('Wave corpse page',`${srcName} page ${page} | visible ${cards.length} | dynamically eligible priced normal corpses +${added}`);
                     if(!pages.size)break;
                     next=Math.min(...pages);
                     await sleep(120);
@@ -2717,7 +2834,7 @@ if(card?.dataset?.dead!=='1'||card?.dataset?.eligible!=='1')return false;
     }
 
     function pfCorpseCandidateLabel(x){
-        if(x.source==='wave')return `gate ${x.normal.gate} wave ${x.normal.wave} | ${x.normal.name} #${x.normal.monsterId}`;
+        if(x.source==='wave')return `${pfWaveSourceName(x.normal)} | ${x.normal.name} #${x.normal.monsterId}`;
         return `${PF_DUNGEON_TYPE_LABELS[x.dungeonType]||'Dungeon'} instance ${x.m.instanceId} loc ${x.m.locId} | ${x.m.name} #${x.m.dgmid}`;
     }
 
@@ -5348,7 +5465,7 @@ if(aliveNormals.length){
             if(!(cap>0)){
                 capUnreadable++;
                 polyPveSetStatus(`Loot cap unreadable — preserving stamina: ${m.name}`,instanceId,m.locId);
-                pfLog('Cube PvE skip',`${m.name} #${m.dgmid} | no "DMG req" on its battle page and no target set in ⚙️ DMG — set one there to farm it`);
+                pfLog('Cube PvE skip',`${m.name} #${m.dgmid} | no "DMG req" on its battle page and no target set in ⚙️ Settings — set one there to farm it`);
                 continue;
             }
             const damage=info.damage||0;
@@ -6128,10 +6245,10 @@ const reusedAutoCalibration=!!(opts.autoSequence && opts.targetDgmid!=null &&
         document.querySelectorAll('.priority-gribble-toggle').forEach(e=>{e.textContent='Gribble ALWAYS ON · HP order';e.disabled=true;e.title='Gribble is always ON, targeting 10M in the current lowest-HP queue (FSP/feed).' });
         document.querySelectorAll('.priority-small-toggle').forEach(e=>{e.checked=!!pfCfg.useSmall;e.disabled=false});
         document.querySelectorAll('.priority-small-pots').forEach(e=>{if(document.activeElement!==e)e.value=pfCfg.maxSmall;e.disabled=false});
-        document.querySelectorAll('.priority-pots').forEach(e=>{if(pfLargePotsAvail!=null)e.max=String(pfLargePotsAvail+pfPots);e.value=Math.min(pfCfg.maxPots,pfLargePotsAvail!=null?pfLargePotsAvail+pfPots:pfCfg.maxPots);e.disabled=false;e.title=pfLargePotsAvail==null?'Inventory not scanned yet':`${pfLargePotsAvail} Large Stamina Potion(s) currently available`});
+        document.querySelectorAll('.priority-pots').forEach(e=>{if(document.activeElement!==e)e.value=pfCfg.maxPots;/* 5.1.4.5 */e.disabled=false;e.title=pfLargePotsAvail==null?'Inventory not scanned yet':`${pfLargePotsAvail} Large Stamina Potion(s) currently available`});
         document.querySelectorAll('.priority-autoheal-mode').forEach(e=>{e.value=pfCfg.autoHealMode;e.disabled=false});
         document.querySelectorAll('.priority-fireball').forEach(e=>{e.checked=!!pfCfg.useFireball;e.disabled=false});
-        document.querySelectorAll('.priority-manapots').forEach(e=>{e.value=pfCfg.maxManaPots;e.disabled=false;e.title=pfManaPotsAvail==null?'Inventory not scanned yet':`${pfManaPotsAvail} Mana Potion(s) currently available`});
+        document.querySelectorAll('.priority-manapots').forEach(e=>{if(document.activeElement!==e)e.value=pfCfg.maxManaPots;e.disabled=false;e.title=pfManaPotsAvail==null?'Inventory not scanned yet':`${pfManaPotsAvail} Mana Potion(s) currently available`});
         document.querySelectorAll('.priority-autoopen').forEach(e=>{e.checked=!!pfCfg.autoOpen;e.disabled=false});
         document.querySelectorAll('.priority-final-boss').forEach(e=>{e.checked=pfShadowBossEnabled();e.disabled=false});
         document.querySelectorAll('.priority-final-boss-cap').forEach(e=>{if(document.activeElement!==e)e.value=pfShadowBossEnabled()?dmShadowBossLabel():'off'});
@@ -6167,7 +6284,7 @@ const reusedAutoCalibration=!!(opts.autoSequence && opts.targetDgmid!=null &&
     window.pfClearSmallHold=(e,id)=>{e?.stopPropagation();const led=pfLedger(id);if(!led.smallBlocked)return;
         if(!confirm('Only clear the Small potion verification hold AFTER confirming the game stamina and potion inventory manually. The reserved potion count will NOT be reset. Continue?'))return;
         pfLedgerSet(id,{smallBlocked:false});pfLog('Small potion hold cleared by user',`#${id}; reserved count ${led.prioritySmall} retained`);pfUpdate();};
-    window.pfSetPots=e=>{e?.stopPropagation();const lim=pfLargePotsAvail==null?9999:pfLargePotsAvail;pfCfg.maxPots=Math.max(0,Math.min(parseInt(e.target.value)||0,lim));pfSave();pfLog('Dungeon LSP limit saved',String(pfCfg.maxPots));pfUpdate()};
+    window.pfSetPots=e=>{e?.stopPropagation();pfCfg.maxPots=Math.max(0,Math.min(parseInt(e.target.value)||0,9999));/* 5.1.4.5 */pfSave();pfLog('Dungeon LSP limit saved',String(pfCfg.maxPots));pfUpdate()};
     window.pfSetAutoHealMode=e=>{e?.stopPropagation();pfCfg.autoHealMode=['off','dead','10','25'].includes(e.target.value)?e.target.value:'off';pfSave();pfLog('Dungeon heal mode saved',pfCfg.autoHealMode);pfUpdate()};
     window.pfSetFireball=e=>{e?.stopPropagation();pfCfg.useFireball=!!e.target.checked;
         try{localStorage.setItem('dagorath_fireball_optin_v1','1')}catch{}
@@ -6727,7 +6844,7 @@ definitive.add(key);runDead++;progressed=true;
     async function pfRunShadowBoss7B(instanceId,initialBoss){
         const id=String(instanceId);
         if(!pfShadowBossEnabled())return {status:'disabled',reason:'final boss OFF'};
-        if(initialBoss?.name&&dmMonsterDisabled(initialBoss.name,'Boss 7B'))return {status:'disabled',reason:'boss unticked in ⚙️ DMG'};
+        if(initialBoss?.name&&dmMonsterDisabled(initialBoss.name,'Boss 7B'))return {status:'disabled',reason:'boss unticked in ⚙️ Settings'};
         if(pfActive||gribbleActive||pfPriorityRunning||gribbleRunning||castleBusy||polyPveBusy){
             throw Error('Boss 7B cannot start while another dungeon combat owns this tab');
         }
@@ -8110,7 +8227,7 @@ definitive.add(key);runDead++;progressed=true;
         </tr></thead><tbody>`;
 
         if (!list.length) {
-            html += `<tr><td colspan="4" style="padding:30px;text-align:center;color:#666;font-style:italic;">Nothing found (No active dungeons or loot available)</td></tr>`;
+            html += `<tr><td colspan="4" style="padding:30px;text-align:center;color:#666;font-style:italic;">Nothing found (No active dungeons or loot available)<br>Set up the next dungeon in ⚙️ Settings.</td></tr>`;
         } else {
             list.forEach(inst => {
                 const hasLoot = inst.count > 0;
@@ -8142,7 +8259,7 @@ definitive.add(key);runDead++;progressed=true;
                               <div style="display:flex;justify-content:center;gap:7px;align-items:center;flex-wrap:wrap;">
                                 <select class="priority-strategy" title="${PF_STRATEGY_HELP[pfCfg.strategy]||''}" onchange="window.pfSetStrategy(event)" onclick="event.stopPropagation()" style="${sel}max-width:230px;"><option value="AUTO" title="${PF_STRATEGY_HELP.AUTO}">AUTO — Gribble only</option><option value="A" title="${PF_STRATEGY_HELP.A}">A — Cheapest treats + Gribble</option><option value="C" title="${PF_STRATEGY_HELP.C}">B — Treats + potions + Gribble</option><option value="D" title="${PF_STRATEGY_HELP.D}">C — Full loot, every mob + Gribble</option></select>
                                 <label title="Gribble always drops a Full Stamina Potion at 1M; 10M also gives a large treat. Used in every mode." style="${lab}">Gribble <select class="dm-gribble-cap" onchange="window.dmSetGribbleCap(event)" onclick="event.stopPropagation()" style="${sel}"><option value="10M" ${gl==='10M'?'selected':''}>10M</option><option value="1M" ${gl==='1M'?'selected':''}>1M</option></select></label>
-                                <label title="Large Stamina Potions this dungeon may use (only after current stamina is spent)." style="${lab}">Large pots <input class="priority-pots" type="number" min="0" max="${pfLargePotsAvail==null?'9999':pfLargePotsAvail}" value="${pfCfg.maxPots}" onchange="window.pfSetPots(event)" onclick="event.stopPropagation()" style="width:42px;${sel}"></label>
+                                <label title="Large Stamina Potions this dungeon may use (only after current stamina is spent)." style="${lab}">Large pots <input class="priority-pots" type="number" min="0" max="9999" value="${pfCfg.maxPots}" onchange="window.pfSetPots(event)" onclick="event.stopPropagation()" style="width:42px;${sel}"></label>
                                 <label style="${lab}">Heal <select class="priority-autoheal-mode" onchange="window.pfSetAutoHealMode(event)" onclick="event.stopPropagation()" style="${sel}"><option value="off">OFF</option><option value="dead">Dead only</option><option value="10">≤10%</option><option value="25">≤25%</option></select></label>
                                 <label title="Leave on: never switch the game's Auto Farm off; automatic dungeon runs wait while it runs and hit when it is off or pauses itself. Pause: switch it off right before a dungeon hit and back on 15 s after." style="${lab}">Game AF <select class="dm-af-mode" onchange="window.dmSetAfMode(event)" onclick="event.stopPropagation()" style="${sel}"><option value="leave" ${dmAfMode()==='leave'?'selected':''}>Leave on</option><option value="pause" ${dmAfMode()==='pause'?'selected':''}>Pause for hits</option></select></label>
                                 <label title="Mage only: use Fireball on 10M+ targets when stamina and mana allow." style="${lab}"><input class="priority-fireball" type="checkbox" ${pfCfg.useFireball?'checked':''} onchange="window.pfSetFireball(event)" onclick="event.stopPropagation()"> Fireball (mage)</label>
@@ -8827,18 +8944,18 @@ const safeUrl = dmEscHtml(url);
 <div id="Dungeon-dropdown-content" style="display:none;position:fixed;left:50%;transform:translateX(-50%);top:60px;width:95vw;max-width:700px;background:rgba(18,18,24,0.90);box-shadow:0 10px 40px rgba(0,0,0,0.9);max-height:calc(100vh - 150px);border-radius:12px;padding:0;z-index:1000;border: 1px solid rgba(255,255,255,0.15);overflow:hidden;backdrop-filter:blur(15px);font-family:sans-serif;">
     <div style="background:linear-gradient(90deg,rgba(255,211,105,0.15),rgba(0,0,0,0));padding:12px 15px;border-bottom:1px solid #FFD369;display:flex;align-items:center;position:relative;justify-content:center;">
         <span style="color:#FFD369;font-weight:800;font-size:14px;text-transform:uppercase;letter-spacing:1px;">⚔️ [DA] Dagorath Alliance ⚔️</span>
-        <span style="font-size:10px;color:#666;position:absolute;right:15px;">V5.1.4</span>
+        <span style="font-size:10px;color:#666;position:absolute;right:15px;">V5.1.4.5</span>
     </div>
 <div id="dm-auto-status" role="status" aria-live="polite" style="padding:8px 12px;background:#101820;border-bottom:2px solid #66bb6a;color:#66bb6a;font-size:11px;font-weight:800;text-align:center;white-space:normal;overflow-wrap:anywhere;">● AUTO: checking status...</div>
     <div id="dm-tabs-header" style="display:flex;justify-content:center;background:rgba(0,0,0,0.3);padding:0 5px;gap:2px;border-bottom:1px solid #222;">
         <button class="dm-tab active" data-tab="dm-tab-mobs"       style="flex:1;padding:12px 2px;background:transparent;color:#FFD369;border:none;border-bottom:2px solid #FFD369;cursor:pointer;font-size:13px;font-weight:800;text-transform:uppercase;white-space:nowrap;">🏰 Mobs</button>
         <button class="dm-tab"        data-tab="dm-tab-bosses"     style="flex:1;padding:12px 2px;background:transparent;color:#888;border:none;border-bottom:2px solid transparent;cursor:pointer;font-size:13px;font-weight:800;text-transform:uppercase;white-space:nowrap;">👑 Dead Bosses</button>
-        <button class="dm-tab"        data-tab="dm-tab-dmg"        style="flex:0.6;padding:12px 2px;background:transparent;color:#888;border:none;border-bottom:2px solid transparent;cursor:pointer;font-size:13px;font-weight:800;text-transform:uppercase;">⚙️ DMG</button>
+        <button class="dm-tab"        data-tab="dm-tab-dmg"        style="flex:1;padding:12px 2px;background:transparent;color:#888;border:none;border-bottom:2px solid transparent;cursor:pointer;font-size:13px;font-weight:800;text-transform:uppercase;white-space:nowrap;">⚙️ Settings</button>
     </div>
     <div id="dm-scan-indicator" style="display:none;padding:4px 10px;background:#151515;border-bottom:1px solid #2a2a2a;color:#FFD369;font-size:9px;text-align:center;pointer-events:none;">⏳ Refreshing dungeon data… existing controls remain available</div>
     <div class="dm-tab-wrapper"><div id="dm-tab-mobs"       class="dm-tab-content" style="display:block;max-height:350px;overflow-y:auto;overscroll-behavior:contain;padding:15px;"><div id="dm-mobs-body"       style="color:#888;font-size:11px;text-align:center;">Scanning Mobs...</div></div><div class="dm-scroll-arrow">▼</div></div>
     <div class="dm-tab-wrapper"><div id="dm-tab-bosses"     class="dm-tab-content" style="display:none;max-height:350px;overflow-y:auto;overscroll-behavior:contain;padding:15px;"><div id="dm-bosses-body"     style="color:#888;font-size:11px;text-align:center;">No dead boss found.</div></div><div class="dm-scroll-arrow">▼</div></div>
-    <div class="dm-tab-wrapper"><div id="dm-tab-dmg" class="dm-tab-content" style="display:none;max-height:350px;overflow-y:auto;overscroll-behavior:contain;padding:15px;"><div id="dm-dmg-body" style="color:#888;font-size:11px;"></div></div></div>
+    <div class="dm-tab-wrapper"><div id="dm-tab-dmg" class="dm-tab-content" style="display:none;max-height:max(200px,min(620px,calc(100vh - 290px)));overflow-y:auto;overscroll-behavior:contain;padding:15px;"><div id="dm-dmg-body" style="color:#888;font-size:11px;"></div></div></div>
 </div>`;
 
         dmMenuWrapper=wrapper;
