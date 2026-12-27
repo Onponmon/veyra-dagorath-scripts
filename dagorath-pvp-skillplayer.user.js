@@ -1,17 +1,21 @@
 // ==UserScript==
 // @name         Dagorath-PvP-SkillPlayer
 // @namespace    http://tampermonkey.net/
-// @version      3.0.1
+// @version      4.1.7.2
 // @updateURL    https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-pvp-skillplayer.user.js
 // @downloadURL  https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-pvp-skillplayer.user.js
-// @description  Plays your PvP turns for you. AUTO PLAY kept off all battle, follows your build exactly and re-plans the best combination from your real tokens if it can't; background-tab safe.
+// @description  v4.0: no builds needed for every class (Archer, Assassin, Hunter, Berserker, Paladin, Warrior, Saint, Inquisitor, Cleric, Grand Mage, Magic Knight, Mage) - every move auto-planned from skill numbers, crit stats and learned damage (guaranteed kills, fewest turns to kill, Party area damage). v3.2: Auto Solo off by default, shared-storage-safe history. Grand Mage Solo decisions (Classic, Hybrid, Adaptive), local battle history and damage learning. Includes hit cards, base classes, Party and Auto Solo coordination.
 // @author       Dagorath Alliance
 // @match        https://demonicscans.org/*
 // @match        https://www.demonicscans.org/*
 // @match        https://veyragame.com/*
 // @match        https://www.veyragame.com/*
+// @exclude      https://demonicscans.org/game_mail.php*
+// @exclude      https://www.demonicscans.org/game_mail.php*
 // @exclude      https://demonicscans.org/title/*
 // @exclude      https://www.demonicscans.org/title/*
+// @exclude      https://veyragame.com/game_mail.php*
+// @exclude      https://www.veyragame.com/game_mail.php*
 // @exclude      https://veyragame.com/title/*
 // @exclude      https://www.veyragame.com/title/*
 // @supportURL   https://gist.github.com/sudoneos/b36ed8b9c5cb57344ba11ad6c069d03b
@@ -21,20 +25,63 @@
 // @run-at       document-idle
 // ==/UserScript==
 
-// Patched copy (Onponmon), based on Dagorath-PvP-SkillPlayer 3.0:
-//   3.0.1 (2026-12-24): solo loop. "Run solo matches" queues, plays and returns to the lobby until the
-//   solo tokens are at 0, then switches itself off. Off until pressed; never refills tokens.
+// Patched copy (Onponmon), based on Dagorath-PvP-SkillPlayer 4.1.7:
+//   4.1.7.1 (2026-12-27): both sites; our solo loop from 3.0.1 carried over ("Run solo matches" queues, plays and
+//   returns to the lobby until the solo tokens are at 0, then switches itself off. Off until pressed; never refills tokens).
+//   4.1.7.2 (2026-12-27): the planner forgot the mark (Judgment Seal etc.) it had just put on the enemy, because the move
+//   was filed under the next turn: a Cleric alternated Seal and Slash and never used Power Slash.
+
+// v4.0.4: read "Combined critical chance" and "Critical damage multiplier" of the PvP Attack Set
+// (Stats page → Pet & combat breakdown). Works on a live page or on a background-fetched copy.
+function dagReadPvpCrit(doc) {
+    try {
+        const T = (el) => String(el.textContent || '').replace(/\s+/g, ' ');
+        let best = null;
+        for (const el of doc.querySelectorAll('div, section, article, td, li')) {
+            const t = T(el);
+            if (!/PvP Attack Set/i.test(t) || !/Combined critical chance/i.test(t)) continue;
+            if (/PvP Defense Set/i.test(t) || /PvE Set/i.test(t)) continue;
+            if (!best || t.length < best.length) best = t;
+        }
+        if (!best) return null;
+        const c = best.match(/Combined critical chance\s*([\d.,]+)\s*%/i), m = best.match(/Critical damage multiplier\s*[×x]?\s*([\d.,]+)/i);
+        if (!c || !m) return null;
+        const crit = Number(c[1].replace(',', '.')), mult = Number(m[1].replace(',', '.'));
+        if (!(crit > 0 && crit <= 100 && mult >= 1 && mult < 20)) return null;
+        // class weapons that change skills (v4.0.6): Seleneion = Black Sky Volley rain 3x normal damage per tick
+        let seleneion = false;
+        for (const el of doc.querySelectorAll('div, section, article, td, li, table')) {
+            const t = T(el);
+            if (/PvP Attack Set/i.test(t) && /Equipped pieces|Equipment/i.test(t) && !/PvP Defense Set|PvE Set/i.test(t) && /Seleneion/i.test(t)) { seleneion = true; break; }
+        }
+        return { crit, mult, seleneion };
+    } catch { return null; }
+}
+function dagSaveCrit(v, src) {
+    try {
+        const k = 'dagPvpSkillPlayer:archer33:cfg';
+        const all = JSON.parse(localStorage.getItem(k) || '{}') || {};
+        all.crit = v.crit; all.mult = v.mult; all.critAuto = { at: Date.now(), src };
+        if (v.seleneion != null) all.rainWeapon = v.seleneion ? 'seleneion' : '';
+        localStorage.setItem(k, JSON.stringify(all));
+    } catch {}
+}
 
 function dagSkillPlayerMain(SCRIPT_VERSION) {
     'use strict';
+    // Prevent two copies of this customized version starting in one page.
+    if (window.__dagSPv2Started) {
+        document.getElementById('dagSPv2Boot')?.remove();
+        return;
+    }
 
     // Background-tab mitigation (Chromium/Brave/Chrome):
     // Chromium can heavily throttle timers in hidden tabs. A very low-level Web Audio
     // keepalive can prevent some intensive timer throttling, but browsers may still
     // suspend the page or audio context. Start/resume only after a real user gesture.
     // It is deliberately only enabled while the tab is hidden.
-    const dagBackgroundKeepAlive = (() => {
-        let ctx = null, oscillator = null, gain = null, started = false;
+    (() => {
+        let ctx = null, oscillator = null, gain = null;
         function start() {
             try {
                 const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -49,7 +96,6 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
                     oscillator.connect(gain);
                     gain.connect(ctx.destination);
                     oscillator.start();
-                    started = true;
                 }
                 if (document.hidden && ctx.state === 'suspended') ctx.resume().catch(() => {});
                 if (!document.hidden && ctx.state === 'running') ctx.suspend().catch(() => {});
@@ -60,7 +106,6 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         document.addEventListener('pointerdown', start, { passive: true });
         document.addEventListener('keydown', start, { passive: true });
         document.addEventListener('visibilitychange', start);
-        return { start };
     })();
     try { const b = document.getElementById('dagSPv2Boot'); if (b) b.remove(); window.__dagSPv2Started = true; } catch {}
 
@@ -69,6 +114,8 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
     //  - The game's own AUTO PLAY lets the server play your turns, which doesn't
     //    count for season achievements. This script keeps the battle on manual
     //    (enemy turns at 1s) and clicks YOUR skills with the game's own useSkill().
+    //  - Grand Mage Solo: Hybrid can override the next move to finish or survive.
+    //    Adaptive forecasts four moves. Classic keeps the original logic.
     //  - Opening: a build you make in the panel (✏️ Build my own), one skill per
     //    turn. It follows the real turn number, protects tokens for full-bar hits,
     //    and drops to your ticked skills if anything goes wrong.
@@ -95,6 +142,9 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         if (old) old.remove();
     }
     silenceOldSkillPlayers();
+    // The old PvP AutoFarm must never queue or cast skills in parallel with this script.
+    // Its Tampermonkey entry should also be disabled by the user.
+    try { localStorage.setItem('dagPvpSoloAutoFarm:enabled', 'false'); } catch {}
     const ACTION_DELAY_MS = 1000; // "combat 1 sec" pacing between our own actions
 
     // ---- storage keys ----
@@ -211,12 +261,14 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
     }
     function setEnabled(v) {
         localStorage.setItem(ENABLED_KEY, v ? 'true' : 'false');
+        if (!v) { publishSoloReady(false); releaseAutoSoloLease(); soloStatus = 'Waiting for the PvP lobby'; }
         renderToggleState();
+        updateAutoSoloPanel();
     }
     const lsGet = (k, fb) => { try { const v = localStorage.getItem(k); return v === null ? fb : JSON.parse(v); } catch { return fb; } };
     const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
     const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
-    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    const sleep = (ms) => new Promise(r => { setTimeout(r, ms); });
 
     // ---- access to the page's own battle state (shared JS scope, @grant none) ----
     function pageReady() {
@@ -435,6 +487,17 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         };
         return pick(false) || pick(true);
     }
+    // Base classes and characters with only the starter attacks need no advanced resource.
+    // Prefer live skills over the last class saved by another character in this browser.
+    function usesBaseTurns() {
+        const live = liveSkills();
+        if (!live.length) return isBaseClass();
+        if (live.some(s => Number(s.requires_full_resource) > 0)) return false;
+        const found = detectClass();
+        if (found) return !!CLASSES[found].base;
+        const active = usableSkills(live);
+        return active.length > 0 && active.every(s => ['slash', 'power slash'].includes(norm(s.name)));
+    }
     const openingOn = () => true;          // pick "No build" to play without an opening
     // ---- 🎭 Build per opponent class ----
     const BASES = [
@@ -555,9 +618,11 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         return (!p || p.match !== mk) ? { match: mk, step: 0 } : p;
     }
     const saveProgress = (p) => lsSet(K.progress, p);
-    const openingActive = (set) => { const p = getProgress(); return openingOn(set) && !p.dropped && !p.pending && p.step < openingSeq(set).length; };
+    // v4.1.2: in Adapted autoplay the old build machinery is switched off completely (no build steps, no 'build kept failing')
+    const plannerOn = () => { try { return archer.active(); } catch { return false; } };
+    const openingActive = (set) => { if (plannerOn()) return false; const p = getProgress(); return openingOn(set) && !p.dropped && !p.pending && p.step < openingSeq(set).length; };
     // ---- Which of YOUR turns is it? ----
-    // Every move you make (yourself, the game's timer, the game's Auto Play or this script) changes your bar
+    // For advanced classes each move (manual, timer or script) changes the bar
     // (0→25→50→75→100→0). The script watches the bar from the start of the battle - even while Auto-play
     // is off - so it always knows how many of your turns have been played.
     // ---- Your bar's cycle ----
@@ -590,11 +655,37 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         return 1;
     }
     const TURNS_KEY = OPEN + ':turnCounter';
+    function serverTurn() {
+        try { return numOf(stateData.match.turn_no); } catch { return null; }
+    }
+    // Count only turns we observed as our own. Enemy moves and repeated polls cannot
+    // advance the build. A change of turn_no also works if a fast enemy turn was missed.
+    function updateBaseCounter(tc, mk, bar) {
+        const mine = myTurnNow(), tn = serverTurn(), tok = tokensNow();
+        if (!tc || tc.match !== mk || !tc.baseMode) {
+            const p = getProgress();
+            tc = { match: mk, baseMode: true, seen: p.step, offset: 0, armed: false,
+                exact: p.step > 0 || tok === TOKEN_CAP || (tn != null && tn <= 2) };
+        }
+        if (tc.armed && (!mine || (tn != null && tc.ownTurn != null && tn > tc.ownTurn))) {
+            tc.seen++;
+            tc.armed = false;
+        }
+        if (mine) {
+            if (!tc.armed || tc.ownTurn == null) tc.ownTurn = tn;
+            tc.armed = true;
+        }
+        tc.lastTok = tok;
+        tc.lastBar = bar;
+        lsSet(TURNS_KEY, tc);
+        return tc;
+    }
     function updateTurnCounter() {
         if (!pageReady()) return null;
         const mk = matchKey(), bar = focusNow();
         let tc = lsGet(TURNS_KEY, null);
-        if (!tc || tc.match !== mk) {
+        if (usesBaseTurns()) return updateBaseCounter(tc, mk, bar);
+        if (!tc || tc.match !== mk || tc.baseMode) {
             // Seen from the very first turn (bar empty, full tokens)? Then the count is exact.
             const fresh = bar === 0 && tokensNow() === TOKEN_CAP;
             tc = { match: mk, seen: 0, lastBar: bar, exact: fresh, offset: 0, armed: false, lastTok: tokensNow() };
@@ -634,6 +725,12 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
             }
             return;
         }
+        // A confirmed move can be visible in the build before a turn transition
+        // reaches the page. A static bar must never rewind a confirmed step.
+        if (tc.baseMode && !p.pending && tc.seen < p.step + (tc.offset || 0)) {
+            tc.seen = p.step + (tc.offset || 0);
+            lsSet(TURNS_KEY, tc);
+        }
         const turnNow = tc.seen - (tc.offset || 0);
         if (p.pending) {
             if (turnNow < 0) return;                       // waiting for the turn the repeat starts on
@@ -656,7 +753,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         const tc = lsGet(TURNS_KEY, null);
         if (!tc || tc.match !== matchKey()) return;
         const bar = focusNow();
-        const want = bar >= 100 ? 100 : Math.max(0, Math.min(75, Math.round(bar / 25) * 25));
+        const want = tc.baseMode ? 0 : bar >= 100 ? 100 : Math.max(0, Math.min(75, Math.round(bar / 25) * 25));
         let phase = 0; while (phase < 8 && barAtStep(phase) !== want) phase++;
         if (phase >= 8) phase = 0;
         tc.offset = tc.seen - phase; tc.exact = true; lsSet(TURNS_KEY, tc);
@@ -691,7 +788,8 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         } catch {}
         return 'solo';
     }
-    const typeOverride = () => { const v = lsGet(TYPE_KEY, 'auto'); return v === 'solo' || v === 'party' ? v : 'auto'; };
+    // v4.0.2: no builds any more, so the battle type is always detected automatically (no override)
+    const typeOverride = () => 'auto';
     function autoBattleType() {
         const mk = matchKey();
         if (typeCache.match !== mk || !typeCache.type) {
@@ -738,14 +836,15 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
 
     // v2.7: does the rest of your build still work from your REAL tokens? (every paid / ⚡ step affordable)
     function presetStillWorks(seq, step) {
-        let t = tokensNow(), f = focusNow();
+        const base = usesBaseTurns();
+        let t = tokensNow(), f = base ? 0 : focusNow();
         for (let i = step; i < seq.length; i++) {
             const sk = findSkillByName(seq[i]);
             if (!sk) return false;
             const cost = Number(sk.cost || 0), full = Number(sk.requires_full_resource || 0) > 0;
             if (cost > t || (full && f < 100)) return false;
             t = Math.min(TOKEN_CAP, t - cost + (cost === 0 ? 3 : 0));
-            f = nextBar(f);
+            if (!base) f = nextBar(f);
         }
         return true;
     }
@@ -756,7 +855,9 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         const skills = usableSkills(getSkills()).filter(s => String(s.target || 'enemy') === 'enemy' && !refusedThisTurn.has(String(s.id)));
         if (!skills.length || skills.some(s => !table[s.name] || table[s.name].n == null)) return null;   // needs every skill's damage
         const H = Math.max(1, Math.min(40, seq.length - step));
-        const bars = []; { let f = focusNow(); for (let i = 0; i < H; i++) { bars.push(f); f = nextBar(f); } }
+        const bars = [], base = usesBaseTurns();
+        let f = base ? 0 : focusNow();
+        for (let i = 0; i < H; i++) { bars.push(f); if (!base) f = nextBar(f); }
         const val = (s, i) => {
             const r = table[s.name] || {}, boosted = bars[i] >= 100;
             const hit = boosted && r.f != null ? r.f : r.n;
@@ -799,6 +900,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         const seq = openingSeq(set);
         const step = getProgress().step;
         const wanted = seq[step];
+        const baseMode = usesBaseTurns();
         let skill = findSkillByName(wanted);
         let note = '';
         if (!skill) note = `"${wanted}" not found`;
@@ -806,7 +908,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         else if (!canAfford(skill)) { note = `${skill.name} not affordable (🪙${tokensNow()}, bar ${focusNow()})`; skill = null; }
 
         // Token guard: on a normal turn, don't spend if it means your next full-bar hit can't fire.
-        if (skill && focusNow() < 100 && Number(skill.cost || 0) > 0 && !Number(skill.requires_full_resource || 0)) {
+        if (!baseMode && skill && focusNow() < 100 && Number(skill.cost || 0) > 0 && !Number(skill.requires_full_resource || 0)) {
             const ifSpend = brokenFullBarTurns(seq, step, false);
             const ifSlash = brokenFullBarTurns(seq, step, true);
             if (ifSpend > ifSlash) {
@@ -816,7 +918,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         }
         // Safety net: never waste a full bar on a free hit. If the build says Slash (or another free skill) on a
         // full-bar turn and your ⚡ skill is affordable without costing a later full-bar hit, use the ⚡ skill.
-        if (skill && Number(skill.cost || 0) === 0 && focusNow() >= focusMax()) {
+        if (!baseMode && skill && Number(skill.cost || 0) === 0 && focusNow() >= focusMax()) {
             const big = usableSkills(getSkills())
                 .filter(x => Number(x.requires_full_resource || 0) > 0 && String(x.target || 'enemy') === 'enemy' && !refusedThisTurn.has(String(x.id)) && canAfford(x))
                 .sort((a, b) => Number(b.cost || 0) - Number(a.cost || 0))[0];
@@ -826,7 +928,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         if (skill) return { skill };
         // Full bar but the planned hit can't be paid: use the full bar on your strongest affordable attack
         // (by your 📊 damage, else the priciest) - as long as it doesn't cost a later full-bar hit.
-        if (focusNow() >= focusMax()) {
+        if (!baseMode && focusNow() >= focusMax()) {
             const dmg = dmgTable();
             const power = (x) => { const r = dmg[x.name] || {}; const v = r.f != null ? r.f : r.n; return v != null ? v : Number(x.cost || 0); };
             const slashBroken = brokenFullBarTurns(seq, step, true);
@@ -859,6 +961,15 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
     async function confirmTurnPassed(before) {
         const start = Date.now();
         while (Date.now() - start < TURN_CONFIRM_MS) {
+            if (before.baseMode && before.match === matchKey()) {
+                const tn = serverTurn();
+                if (!myTurnNow() || (before.turn != null && tn != null && tn > before.turn)) {
+                    // Observe the edge even when this confirmation runs between two ticks.
+                    if (!sawTurnEnd) updateTurnCounter();
+                    sawTurnEnd = true;
+                    if (before.free) return true;
+                }
+            }
             if (tokensNow() !== before.tokens || focusNow() !== before.focus) return true;
             if (!myTurnNow()) sawTurnEnd = true;
             await sleep(120);
@@ -870,6 +981,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
     // 0 -> 1st turn of the cycle, 25 -> 2nd, 50 -> 3rd, 75 -> 4th, 100 -> 5th (full bar).
     // If the opening ever slips (a missed or extra move), jump to the next step that matches the bar.
     function resyncOpening(set) {
+        if (usesBaseTurns()) return;
         const bar = focusNow();
         if (bar % 25 !== 0 || bar > 100 || focusMax() !== 100) return;
         const p = getProgress();
@@ -885,7 +997,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
 
     // Never wait forever on the game: give up after a few seconds and try again next tick.
     function withTimeout(promise, ms) {
-        return Promise.race([Promise.resolve(promise), new Promise(r => setTimeout(() => r('__timeout__'), ms))]);
+        return Promise.race([Promise.resolve(promise), new Promise(r => { setTimeout(() => r('__timeout__'), ms); })]);
     }
 
     // Keep enemy turns at 1s (solo). At most one request every 5 seconds; AUTO PLAY is handled separately.
@@ -904,7 +1016,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
             fastTry.tries++;
             lastFastModeAt = Date.now();
             await withTimeout(setSoloControlMode('fast_enemy'), 4000);
-        } catch { fastTry.tries++; }
+        } catch { /* counted before the request */ }
     }
     const gameAutoOn = () => { try { return typeof currentAutoPlayEnabled === 'function' && !!currentAutoPlayEnabled(); } catch { return false; } };
 
@@ -956,7 +1068,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         hyb.clickAt = Date.now(); hyb.expect = !gameAutoOn(); btn.click(); return true;
     }
     // Party setting (panel): "⚡ Fast party fights". ON (default): the script manages AUTO PLAY itself -
-    // ON for everyone else's turns, OFF just before and during yours. OFF: the script never touches AUTO PLAY.
+    // ON between your turns. With Fast party fights disabled, keep AUTO PLAY off.
     const PARTY_AUTO_KEY = NS + ':partyAutoHelp';
     const partyAutoHelp = () => lsGet(PARTY_AUTO_KEY, true) !== false;   // v2.9: back - AUTO PLAY on for everyone, paused only for your turn
     // Timing (all from what the game shows): every fighter's move raises turn_no by 1, and with AUTO PLAY on
@@ -970,8 +1082,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         if (tn !== null && tn !== hyb.tn) { hyb.tn = tn; hyb.tnAt = now; }
     }
     // v2.6: every turn the game plays for you makes the pause start one fighter earlier (up to 2),
-    // and after 2 stolen turns AUTO PLAY simply stays OFF for the rest of the battle, so your
-    // build (and your tokens for the full-bar hits) can't be spent by the game again.
+    // to leave more time for the planned move.
     let lastStolenAt = 0;
     function hybStolen() {
         if (Date.now() - lastStolenAt < 4000) return;      // the same stolen turn seen twice
@@ -981,11 +1092,17 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
     }
     // v2.9: the page refreshes the battle about once a second; near your turn we ask it to refresh
     // every ~250 ms (the game's own pollState), so the script sees your turn before AUTO PLAY's ~1 s.
-    let lastPollAt = 0, pollBroken = false;
+    let lastPollAt = 0, pollBroken = false, pollPending = false;
     function fastPoll() {
-        if (pollBroken || typeof pollState !== 'function' || Date.now() - lastPollAt < 250) return;
+        if (pollPending || pollBroken || typeof pollState !== 'function' || Date.now() - lastPollAt < 250) return;
         lastPollAt = Date.now();
-        try { const r = pollState(); if (r && typeof r.catch === 'function') r.catch(() => {}); }
+        try {
+            const r = pollState();
+            if (r && typeof r.then === 'function') {
+                pollPending = true;
+                Promise.resolve(r).catch(() => {}).finally(() => { pollPending = false; });
+            }
+        }
         catch (e) { pollBroken = true; console.debug('[SkillPlayer] pollState not usable, fast refresh off', e); }
     }
     function partyHybrid() {
@@ -1022,7 +1139,11 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         if (!mine) hyb.moved = false;
         if (hyb.expect !== null) { if (on === hyb.expect || now - hyb.clickAt > 2500) hyb.expect = null; else return; }
         const alive = (typeof myAlive === 'undefined' || myAlive) && !(meNow() && meNow().alive === false);
-        if (hyb.myTn == null && !mine) return;                       // before your first turn: AUTO PLAY as you set it
+        if (hyb.myTn == null && !mine) {                             // v4.1.1: before your first turn: AUTO PLAY ON (fast from the start),
+            if (alive) fastPoll();                                   // refreshing fast so your first turn is caught before the game plays it
+            if (alive && !on && clickAutoBtn()) logAction('Party: AUTO PLAY on (fast party fight)');
+            return;
+        }
         let n = hyb.gap;
         if (!n) { n = 0; try { for (const side of ['ally', 'enemy']) for (const u of Object.values((stateData.teams[side] || {}).players_by_num || {})) if (u && u.alive !== false && !(u.hp != null && Number(u.hp) <= 0)) n++; } catch {} n = Math.max(2, n); }
         // v2.9.1: fighters who died since your last turn make this round shorter, so your turn comes sooner
@@ -1045,7 +1166,1463 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
     }
 
     // ---- main loop ----
+    // Grand Mage Solo adviser. No networking, timers or extra actions.
+    const smart = (() => {
+        const ROOT = NS + ':gm31:',
+            MODE = ROOT + 'mode',
+            KEEP = 12;
+        const modes = ['Classic', 'Hybrid', 'Adaptive'];
+        const mode = () => modes.find(x => x === lsGet(MODE, 'Hybrid')) || 'Hybrid';
+        const names = CLASSES.grandmage.kit.map(a => a[0]);
+        const canonical = n => names.find(s => norm(s) === norm(n)) || clean(n);
+        const [SL, PS, FB, AS, MS, ED, MC, AC] = names;
+        const factors = {
+            [SL]: 1,
+            [FB]: 8,
+            [AS]: 2,
+            [MS]: 9,
+            [ED]: 12,
+            [MC]: 20,
+            [AC]: 16
+        };
+        const costs = new Map();
+        for (const c of Object.values(CLASSES)) for (const [name, n] of c.kit) costs.set(norm(name), n);
+        const clean = (x, n = 96) => String(x ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
+        const flag = x => x === true || x === 1 || x === '1' || x === 'true';
+        const value = (...args) => {
+            for (let x of args) {
+                if (typeof x === 'string') {
+                    x = x.trim();
+                    if (/^\d{1,3}([., ]\d{3})+$/.test(x)) x = x.replace(/\D/g, '');
+                    if (!/^\d+(\.\d+)?$/.test(x)) continue;
+                    x = Number(x);
+                }
+                if (Number.isFinite(x) && x >= 0 && x < 1e15) return x;
+            }
+            return null;
+        };
+        const hp = u => value(u?.hp, u?.current_hp, u?.hp_current, u?.health);
+        const label = u => clean(u?.username || u?.name || u?.display_name || u?.user_name);
+        const median = arr => arr.length ? arr.slice().sort((a, b) => a - b)[Math.floor((arr.length - 1) / 2)] : 0;
+        const fmt = n => Number.isFinite(n) ? Math.round(n).toLocaleString('en-US') : '?';
+        function identity(ally) {
+            const me = meNow(),
+                id = me.user_id || ally?.user_id || me.player_id || ally?.player_id;
+            const key = id ? 'id-' + id : label(ally) || label(me);
+            return key ? encodeURIComponent(norm(key)) : '';
+        }
+        let active = null,
+            history = [],
+            seenAt = 0,
+            storageIssue = false,
+            lastProblem = '';
+        const db = who => ROOT + 'book:' + who;
+        function validBook(who) {
+            if (!who) return [];
+            const a = lsGet(db(who), []);
+            return Array.isArray(a) ? a.filter(m => m && Array.isArray(m.hits) && Array.isArray(m.lines) && Array.isArray(m.choices)).slice(0, KEEP) : [];
+        }
+        function lobbyKey() {
+            const id = identity(null);
+            if (id || !isLobby()) return id;
+            try {
+                return sessionStorage.getItem(ROOT + 'tab') || '';
+            } catch {
+                return '';
+            }
+        }
+        function save() {
+            if (!active?.dirty || !active.who) return;
+            const {
+                who,
+                rec
+            } = active;
+            try {
+                const prev = validBook(who).filter(m => m.id !== rec.id);
+                const items = [rec, ...prev].sort((a, b) => b.at - a.at).slice(0, KEEP);
+                // Bound local storage even for many long battles. Only retire
+                // older entries from this adviser's own per-player history.
+                let data = JSON.stringify(items);
+                while (data.length > 250000 && items.length > 1) {   // v3.2: ~250 KB per player (was 1.25 MB) - the site's ~5 MB is shared by every script
+                    items.pop();
+                    data = JSON.stringify(items);
+                }
+                localStorage.setItem(db(who), data);
+                active.dirty = false;
+                storageIssue = false;
+            } catch {
+                storageIssue = true;
+            }
+        }
+        function start(who, id, foe) {
+            if (active && active.who === who && active.rec.id === id) return;
+            save();
+            const all = validBook(who);
+            history = all.filter(m => m.id !== id);
+            const rec = all.find(m => m.id === id) || {
+                id,
+                foe,
+                at: Date.now(),
+                result: 'Open',
+                lines: [],
+                hits: [],
+                choices: []
+            };
+            active = {
+                who,
+                rec,
+                dirty: true,
+                stamp: '',
+                raw: new Set(rec.lines.map(x => x.key)),
+                events: new Set(rec.hits.map(x => x.key))
+            };
+            if (who) try {
+                sessionStorage.setItem(ROOT + 'tab', who);
+            } catch {}
+        }
+        function units(side) {
+            return Object.values(stateData.teams?.[side]?.players_by_num || {}).filter(x => x && (x.key || label(x) || hp(x) != null));
+        }
+        function context() {
+            if (location.pathname.toLowerCase() !== '/pvp_battle.php' || !pageReady() || playSet() !== 'solo' || detectClass() !== 'grandmage' || detectBattleType() !== 'solo') return null;
+            const friends = units('ally'),
+                others = units('enemy');
+            if (friends.length > 1 || others.length !== 1) return null;
+            // Do not mix up combatants when the page is between renders.
+            if (friends[0]?.user_id && meNow().user_id && String(friends[0].user_id) !== String(meNow().user_id)) return null;
+            const me = meNow(),
+                ally = friends[0] || me,
+                foe = others[0],
+                m = stateData.match || {};
+            const id = String(m.id || m.match_id || m.active_id || m.battle_id || matchKey());
+            return {
+                who: identity(ally),
+                id,
+                me,
+                ally,
+                foe,
+                m,
+                turn: value(m.turn_no, m.turn_number),
+                own: hp(ally) ?? hp(me),
+                enemy: hp(foe),
+                opponent: label(foe) || 'Opponent',
+                player: label(ally) || label(me)
+            };
+        }
+        function effects(u, side) {
+            const out = {
+                shield: value(u.shield_amount, u.shield_hp, u.shield_value, u.shield?.amount, u.shield) || 0,
+                ward: flag(u.has_shield) || u.shield === true,
+                weak: 0,
+                rupture: 0,
+                dot: 0,
+                debuff: flag(u.has_debuff) || flag(u.debuffed),
+                block: false,
+                amp: false,
+                marks: []
+            };
+            const visit = (v, group = '', key = '', depth = 0) => {
+                if (!v || depth > 3) return;
+                if (Array.isArray(v)) {
+                    for (const p of v.slice(0, 30)) visit(p, group, '', depth + 1);
+                    return;
+                }
+                if (typeof v === 'object' && !v.name && !v.label && !v.effect_name && !v.title && !v.code && !v.effect_key && !v.type && !v.kind && !v.turns && !v.remaining_turns && !v.value) {
+                    for (const [k, p] of Object.entries(v).slice(0, 30)) visit(p, group, k, depth + 1);
+                    return;
+                }
+                const text = clean([key, typeof v === 'string' ? v : '', v.name, v.label, v.effect_name, v.title, v.code, v.effect_key, v.type, v.kind].filter(Boolean).join(' ')).replace(/_/g, ' ');
+                const turns = value(v.turns_remaining, v.remaining_turns, v.turns, v.duration, text.match(/(\d+)\s*t(?:urns?)?\b/i)?.[1]) ?? 1;
+                if (!text || !turns || v.active === false) return;
+                if (out.marks.length < 10) out.marks.push(text.slice(0, 48));
+                if (/shield|barrier|aegis/i.test(text)) {
+                    out.ward = true;
+                    out.shield = Math.max(out.shield, value(v.amount, v.shield_hp, v.value, v.remaining) || 0);
+                }
+                if (/elemental rupture|^rupture\b/i.test(text)) out.rupture = turns;
+                if (/vulnerable/i.test(text)) out.weak = turns;
+                if (/immune|invulnerab|invincib|untargetable/i.test(text)) out.block = true;
+                if (/frostfire|bleed|burn|poison/i.test(text)) out.dot += value(v.damage_per_turn, v.tick_damage) ?? Math.floor((value(v.damage_remaining, v.remaining_damage) || 0) / turns);
+                if (/arcane sacrifice|damage boost|empowered/i.test(text)) out.amp = true;
+                if (group === 'debuffs' || flag(v.is_debuff) || /debuff|vulnerable|frostfire|poison|burn|bleed|silenc|stun|rupture/i.test(text)) out.debuff = true;
+            };
+            for (const k of ['buffs', 'debuffs', 'effects', 'statuses', 'status_effects', 'active_effects', 'active_buffs', 'active_debuffs', 'shield']) {
+                if (k !== 'shield' || typeof u[k] === 'object') visit(u[k], k === 'active_debuffs' ? 'debuffs' : k, k === 'shield' ? 'shield' : '');
+            }
+            const el = document.querySelector?.('#' + side + 'Formation .pSlot');
+            if (el) for (const m of (el.innerText || el.textContent || '').matchAll(/\b(Elemental Rupture|Vulnerable|Frostfire|Poison|Bleed|Burn|Silence|Stun|Shield|Barrier|Invulnerable|Arcane Sacrifice)\s+(\d+)t\b/gi)) if (!out.marks.some(x => norm(x).includes(norm(m[1])))) visit(m[0]);
+            out.ward ||= out.shield > 0;
+            return out;
+        }
+        // Only battle lines are retained. The whole page, game requests and
+        // full player objects never go into the journal.
+        function feed() {
+            const rows = [stateData.logs, stateData.battle_logs, stateData.battle_log, stateData.log, stateData.match?.logs].find(a => Array.isArray(a) && a.length);
+            if (rows) {
+                const result = rows.slice(-360).map(x => typeof x === 'string' ? {
+                    msg: x
+                } : {
+                    msg: x?.message || x?.log_text || x?.text || x?.log_message || x?.content || x?.msg,
+                    at: x?.created_at || x?.timestamp || x?.time,
+                    id: x?.id ?? x?.log_id
+                }).filter(x => typeof x.msg === 'string');
+                if (result.length) return result;
+            }
+            if (!document.querySelector) return [];
+            let box = document.querySelector('#battleLogs,#battleLog,#battleLogBody,#logsContainer,#logContainer,#battleLogContainer,.battle-log,.log-box,.logBox,.logs-body,.battle-log-list,#logsBox,#logBox,#battleLogList,#logsList,#logList,#logFeed,#battleFeed,#battleLogFeed,#logs,.battle-logs,.battleLogs,.log-list,.logs-list,.logsBox,.logFeed,[data-battle-log]');
+            if (!box) {
+                const t = Array.from(document.querySelectorAll('h2,h3,h4,.card-h,.card-title,.title')).find(n => /^battle logs\b/i.test(clean(n.textContent)));
+                const title = t || Array.from(document.querySelectorAll('.card .card-h *,h5,strong,b')).find(n => /^battle logs$/i.test(clean(n.textContent)));
+                box = title?.closest('.card')?.querySelector('.card-b') || title?.parentElement?.nextElementSibling;
+                if (box && !/takes the turn|used .+ on|damage|battle AI/i.test(box.textContent)) return [];
+            }
+            if (!box || box.closest('#' + UI + 'Panel') || box.contains(document.getElementById(UI + 'Panel'))) return [];
+            const arr = (box.innerText || box.textContent || '').slice(-65000).split(/\n+/).map(s => clean(s, 640)).filter(Boolean);
+            const lines = [];
+            for (let line of arr) {
+                const time = line.match(/(?:\d{4}-\d\d-\d\d\s+)?\d\d:\d\d:\d\d/)?.[0];
+                if (time) line = line.replace(time, '').trim();
+                if (line && !/^(?:Battle Logs|Live feed)$/i.test(line)) lines.push({
+                    msg: line,
+                    at: time
+                });else if (time && lines.length) lines[lines.length - 1].at = time;
+            }
+            return lines;
+        }
+
+        // Match structured events with text from newest to oldest, including
+        // repeated damage values. Save an explicit zero and exclude HP deltas
+        // from learning to avoid treating capped overkill as normal damage.
+        function collect(c) {
+            const a = active,
+                r = a.rec;
+            const lines = feed(),
+                count = new Map();
+            const entries = typeof logDetailsMap !== 'undefined' && logDetailsMap ? logDetailsMap instanceof Map ? Array.from(logDetailsMap.entries()) : Object.entries(logDetailsMap) : [];
+            const tail = entries[entries.length - 1];
+            const stamp = JSON.stringify([c.turn, c.own, c.enemy, entries.length, tail?.[0], tail?.[1]?.formula?.target_damage_dealt, lines.length, lines[0], lines[lines.length - 1]]);
+            if (a.stamp === stamp) return;
+            a.stamp = stamp;
+            if (lines.length > 1 && lines[0].at && lines[lines.length - 1].at && String(lines[0].at) > String(lines[lines.length - 1].at)) lines.reverse();
+            for (const line of lines) {
+                const msg = clean(line.msg, 540),
+                    at = clean(line.at, 32);
+                if (!msg || !at && line.id == null && !/damage|used |heals?|turn|victory|defeat|charge|shield|stun|tokens?|wins?|suffers|battle/i.test(msg)) continue;
+                const base = line.id != null ? 'i' + clean(line.id, 36) : at + '|' + msg;
+                const n = (count.get(base) || 0) + 1;
+                count.set(base, n);
+                const key = base + '#' + n;
+                if (a.raw.has(key)) continue;
+                a.raw.add(key);
+                r.lines.push({
+                    key,
+                    msg,
+                    at
+                });
+                a.dirty = true;
+            }
+            if (r.lines.length > 360) r.lines.splice(0, r.lines.length - 360);
+            const matches = [];
+            let ai = false;
+            for (const row of r.lines) {
+                if (/takes the turn/i.test(row.msg)) ai = false;
+                if (/runs out of time.*battle AI/i.test(row.msg)) ai = true;
+                const m = row.msg.match(/^(.+?) used (.+?) on (.+?)\s*[-–]\s*dealt\s+([\d,.]+)\s+damage/i);
+                if (!m) continue;
+                const mine = norm(m[1]) === norm(c.player) || norm(m[3]) === norm(c.opponent);
+                if (!mine && norm(m[1]) !== norm(c.opponent) && norm(m[3]) !== norm(c.player)) continue;
+                matches.push({
+                    row,
+                    mine,
+                    name: canonical(m[2]),
+                    d: value(m[4]),
+                    ai,
+                    used: false
+                });
+                ai = false;
+            }
+            const batch = [];
+            for (const [k, e] of entries.slice(-240).reverse()) {
+                if (e?.kind !== 'attack' || !['ally', 'enemy'].includes(e.target?.side)) continue;
+                if (e.match_id != null && String(e.match_id) !== c.id && 'm' + e.match_id !== c.id) continue;
+                const mine = e.target.side === 'enemy',
+                    name = canonical(e.skill?.name || e.skill_name || 'Attack');
+                const amount = value(e.formula?.target_damage_dealt, e.target?.damage_dealt, e.target_damage_dealt, e.damage);
+                const before = value(e.target?.hp_before),
+                    after = value(e.target?.hp_after);
+                const d = amount ?? (before != null && after != null ? Math.max(0, before - after) : null);
+                if (d == null) continue;
+                const key = 'e' + clean(e.log_id ?? e.id ?? k, 48) + '|' + [e.turn_no, mine, name, d, before].join('/');
+                const prior = r.hits.find(x => x.key === key);
+                let pair;
+                for (let j = matches.length - 1; j >= 0; j--) {
+                    const p = matches[j];
+                    if (p.used || p.mine !== mine || p.name !== name || amount != null && p.d !== amount) continue;
+                    const src = 'f' + p.row.key;
+                    if (prior?.source && prior.source !== src) continue;
+                    if (!prior?.source && r.hits.some(x => x.source === src && !x.key.startsWith('f'))) continue;
+                    pair = p;
+                    p.used = true;
+                    break;
+                }
+                batch.push({
+                    key,
+                    e,
+                    pair,
+                    mine,
+                    name,
+                    d: pair?.d ?? d,
+                    loss: amount == null && !pair
+                });
+            }
+            batch.reverse();
+            for (const p of matches) if (!p.used && p.d != null) batch.push({
+                key: 'f' + p.row.key,
+                e: {},
+                pair: p,
+                mine: p.mine,
+                name: p.name,
+                d: p.d,
+                loss: false
+            });
+            for (const {
+                key,
+                e,
+                pair,
+                mine,
+                name,
+                d,
+                loss
+            } of batch) {
+                const source = pair ? 'f' + pair.row.key : '';
+                const old = r.hits.find(x => x.key === key) || source && r.hits.find(x => x.source === source && x.key.startsWith('f'));
+                // Do not bind a delayed feed line for an identical previous
+                // attack to a new structured hit while only one side updates.
+                if (!old && key.startsWith('f') && r.hits.some(x => x.source === source)) continue;
+                if (a.events.has(key) && !old) continue;
+                if (old && (!source || old.source)) continue;
+                const f = e.formula || {},
+                    t = pair?.row.msg || clean(e.message || e.text, 540);
+                const server = value(e.turn_no, e.turn_number);
+                const flags = [f.critical, f.is_critical, f.is_crit, f.crit, f.critical_hit, f.is_critical_hit, e.critical, e.is_critical, e.is_crit, e.attacker?.is_crit];
+                const crit = /true critical hit/i.test(t) || [f.true_critical, f.true_critical_hit, f.is_true_critical, f.is_true_crit, e.true_critical].some(flag) ? 'true' : flags.some(flag) || /\((?:critical|critical hit)\)/i.test(t) ? 'crit' : pair || flags.some(v => [0, '0', false].includes(v)) ? 'normal' : 'unknown';
+                const self = value(f.opponent_damage, f.attacker_damage_taken, e.opponent_damage, t.match(/opponent damage:\s*(\d+(?:,\d{3})*)/i)?.[1]);
+                const heal = value(t.match(/\bheals\s+(\d+(?:,\d{3})*)/i)?.[1]);
+                const pre = mine && !old ? [...r.choices].reverse().find(x => !x.actual && (server != null ? x.turn === server : x.turn == null || c.turn == null || c.turn - x.turn <= 2)) : null;
+                const marker = old?.pre ?? (pre ? {
+                    charge: pre.charge,
+                    altered: pre.altered
+                } : null);
+                const full = /arcane overload/i.test(t) || flag(f.arcane_overload) || flag(e.arcane_overload) || value(e.attacker?.advanced_resource_before, marker?.charge) === 100;
+                const h = {
+                    key: old?.key || key,
+                    source,
+                    turn: server ?? old?.turn ?? pre?.turn ?? null,
+                    mine,
+                    name,
+                    d,
+                    crit,
+                    full,
+                    loss,
+                    self,
+                    heal,
+                    ai: !!pair?.ai,
+                    pre: marker
+                };
+                if (old) Object.assign(old, h);else {
+                    r.hits.push(h);
+                    a.events.add(key);
+                }
+                const choice = pre || (old && mine ? r.choices.find(x => x.turn === h.turn && x.actual === name) : null);
+                if (choice) {
+                    choice.actual = name;
+                    choice.ai = h.ai;
+                    choice.damage = d;
+                }
+                a.dirty = true;
+            }
+            if (r.hits.length > 240) r.hits.splice(0, r.hits.length - 240);
+        }
+        function observe(force = false) {
+            if (!force && Date.now() - seenAt < 450) return null;
+            seenAt = Date.now();
+            try {
+                const c = context();
+                if (!c) return null;
+                start(c.who, c.id, c.opponent);
+                const r = active.rec;
+                if (r.foe !== c.opponent) {
+                    r.foe = c.opponent;
+                    active.dirty = true;
+                }
+                collect(c);
+                const state = clean(c.m.status);
+                const result = c.enemy === 0 && c.own === 0 ? 'Both down' : c.enemy === 0 ? 'Win' : c.own === 0 ? 'Loss' : /^(victory|defeat|draw)$/i.test(state) ? state : flag(c.m.ended) || /^(finished|ended|complete|completed)$/i.test(state) ? 'Ended' : 'Open';
+                if (r.result !== result && result !== 'Open') {
+                    r.result = result;
+                    active.dirty = true;
+                }
+                if (active.dirty) save();
+                return c;
+            } catch (err) {
+                problem(err);
+                return null;
+            }
+        }
+        function problem(err) {
+            if (!lastProblem) console.debug('[SkillPlayer] Grand Mage adviser unavailable', err);
+            lastProblem = 'Incomplete battle data · Classic fallback';
+        }
+
+        // Unmarked hits, HP-only differences, criticals, and shots into an
+        // altered target are kept in the report but never certify a finisher.
+        function model(c, ally) {
+            const r = active.rec,
+                own = r.hits.filter(h => h.mine);
+            const good = h => h.mine && h.d > 0 && !h.loss && !h.pre?.altered && h.crit === 'normal' && h.name !== AC && h.name !== AS;
+            const sample = h => h.d / (h.full ? 1.4 : 1);
+            const normal = own.filter(good);
+            const bases = arr => arr.filter(h => factors[h.name] && h.name !== FB).map(h => sample(h) / factors[h.name]);
+            const local = bases(normal).slice(-5);
+            const old = history.slice(0, 6).flatMap(m => m.hits.filter(good).slice(-10));
+            const manual = classKey() === 'grandmage' ? dmgTable() : {};
+            const core = value(c.me.core_attack, c.me.core_atk, c.ally.core_attack, c.ally.core_atk) || 0;   // v3.2: no per-player hard-coded value
+            const rough = own.filter(h => h.d > 0 && !h.loss && h.crit === 'unknown' && !h.pre?.altered && ![AC, AS, FB].includes(h.name));
+            const trusted = local.length > 0;
+            const unit = median(local) || value(manual[SL]?.n) || median(bases(rough).slice(-4)) || median(bases(old));
+            const last = own.slice(-5);
+            const recHeal = median(last.map(h => h.heal || 0));
+            const ret = median(last.filter(h => h.self != null && costs.get(norm(h.name)) > 0).map(h => h.self));
+            const actions = r.hits.filter(h => !h.mine && h.d > 0).slice(-12);
+            const evaded = r.lines.filter(x => /evaded with Evasion Instinct/i.test(x.msg) && norm(x.msg).startsWith(norm(c.player) + ' used ')).length;
+            const accuracy = 1 - Math.min(.8, evaded / (own.length + 2));
+            const healEvents = r.lines.map(row => {
+                const m = row.msg.match(/^(.+?) used Heal and restored ([\d,]+) HP/i);
+                return m && norm(m[1]) === norm(c.opponent) ? value(m[2]) : null;
+            }).filter(Boolean);
+            const power = names.map(name => {
+                const hits = normal.filter(h => h.name === name).slice(-3);
+                const same = median(hits.map(sample));
+                const fromTable = value(manual[name]?.n) || 0;
+                const prev = median(old.filter(h => h.name === name).map(sample));
+                const calc = name === PS ? 0 : unit * (factors[name] || 0) + (name === FB && unit ? core * .11 : 0);
+                const n = same || trusted && calc || fromTable || calc || prev;
+                const known = !!(same || trusted && calc && ![AS, AC].includes(name));
+                const self = median(last.filter(h => h.name === name && h.self != null).map(h => h.self)) || (name === SL ? 0 : ret);
+                const spread = same ? Math.min(...hits.map(sample)) / same : local.length ? Math.min(...local) / median(local) : 1;
+                return {
+                    name,
+                    n,
+                    known,
+                    self,
+                    spread: Math.min(1, spread),
+                    boost: value(manual[name]?.f) || 0,
+                    source: same ? 'observed' : trusted && calc ? 'inferred' : fromTable ? 'manual' : prev ? 'history' : 'estimate'
+                };
+            });
+            const tokens = value(c.foe.tokens, c.foe.pvp_tokens, c.foe.token);
+            const resource = value(c.foe.advanced_resource, c.foe.resource);
+            function danger(tok, bar) {
+                let amount = 0,
+                    peak = 0,
+                    criticalPeak = 0,
+                    price = 0;
+                for (const name of new Set(actions.map(x => x.name))) {
+                    const cost = costs.get(norm(name)) ?? null;
+                    if (cost != null && tok != null && tok < cost) continue;
+                    const hits = actions.filter(x => x.name === name);
+                    const high = Math.max(...hits.map(x => x.d));
+                    const regular = hits.filter(x => x.crit === 'normal').map(x => x.d);
+                    const typical = regular.length ? median(regular) : high * (hits.every(x => ['crit', 'true'].includes(x.crit)) ? .55 : 1);
+                    // Observed pattern only. Keep residual risk below full charge.
+                    const phase = norm(name) === 'final wish' && bar != null && bar < 100 ? .18 : 1;
+                    const expected = (typical + .22 * (high - typical)) * phase;
+                    peak = Math.max(peak, high);
+                    if (phase === 1) {
+                        for (const hit of hits) if (['crit', 'true'].includes(hit.crit)) criticalPeak = Math.max(criticalPeak, hit.d);
+                    }
+                    if (expected > amount) {
+                        amount = expected;
+                        price = cost;
+                    }
+                }
+                return {
+                    amount: Math.round(amount * (ally.weak ? 1.15 : 1)),
+                    peak,
+                    criticalPeak,
+                    price
+                };
+            }
+            return {
+                accuracy,
+                power,
+                unit,
+                local: local.length,
+                tokens,
+                resource,
+                recHeal,
+                enemyHeal: median(healEvents.slice(-4)),
+                danger,
+                evidence: trusted ? 'current fight' : unit ? 'estimate' : 'learning'
+            };
+        }
+        function decide(c, classic, kind) {
+            const me = effects(c.ally, 'ally'),
+                foe = effects(c.foe, 'enemy');
+            const m = model(c, me),
+                tok = tokensNow(),
+                bar = focusNow(),
+                restart = afterFull();
+            const planned = classic?.skill?.name || '—';
+            const permitted = usableSkills(liveSkills()).filter(s => names.includes(canonical(s.name)) && s.id != null && !refusedThisTurn.has(String(s.id)) && !flag(s.disabled) && !flag(s.on_cooldown) && !value(s.cooldown_remaining, s.cooldown_turns_left) && value(s.cost) != null && (String(s.target || 'enemy') === 'enemy' || canonical(s.name) === AS));
+            const options = permitted.map(skill => ({
+                ...m.power[names.indexOf(canonical(skill.name))],
+                skill,
+                cost: Number(skill.cost),
+                full: skill.name === AC || flag(skill.requires_full_resource),
+                resource: value(skill.resource_cost) || 0
+            }));
+            const available = (p, t, b) => p.cost <= t && (!p.full || b >= 100) && b >= p.resource;
+            const ready = options.filter(p => available(p, tok, bar) && canAfford(p.skill));
+            const initial = {
+                t: tok,
+                b: bar,
+                h: c.own + me.shield,
+                e: c.enemy,
+                shield: foe.shield,
+                ward: foe.ward,
+                rupture: foe.rupture,
+                debuff: foe.debuff ? 1 : 0,
+                sac: 0,
+                et: m.tokens,
+                eb: m.resource
+            };
+            function damage(p, s) {
+                const over = s.b >= 100;
+                let d = over && p.boost && !p.known ? p.boost : p.n * (over ? 1.4 : 1);
+                if (p.name === MC && s.ward) d *= 1.35;
+                if (p.name === AC && (s.debuff || s.rupture)) d *= 1.5;
+                if (s.rupture) d *= 1.2;
+                if (s.sac) d *= 1.16;
+                return d - s.shield * (p.name === MC ? .5 : 1);
+            }
+            const threat = m.danger(m.tokens, m.resource);
+            const risk = threat.amount + me.dot;
+            const danger = !!(risk && risk >= initial.h * .9);
+            const usable = ready.map(p => {
+                const d = Math.max(0, damage(p, initial));
+                // No critical, speculative buff, pending tick or future explosion
+                // qualifies as a finisher. Reserve ten percent and recent variance.
+                const conservative = Math.max(0, p.n * (bar >= 100 && p.name !== AC ? 1.4 : 1) * p.spread * .9 - foe.shield);
+                const safe = m.accuracy >= .85 && p.known && !foe.block && !(foe.ward && !foe.shield) && conservative >= c.enemy + m.recHeal && p.self < initial.h && p.name !== AS;
+                return {
+                    ...p,
+                    d,
+                    safe
+                };
+            });
+            const row = {
+                turn: c.turn,
+                mode: kind,
+                plan: planned,
+                pick: planned,
+                why: 'Build',
+                own: c.own,
+                enemy: c.enemy,
+                tokens: tok,
+                charge: bar,
+                enemyTokens: m.tokens,
+                enemyBar: m.resource,
+                threat: risk,
+                peak: threat.peak,
+                accuracy: m.accuracy,
+                heal: m.recHeal,
+                base: Math.round(m.unit),
+                samples: m.local,
+                altered: foe.ward || !!foe.rupture || !!foe.weak || me.amp || foe.block,
+                ours: me.marks,
+                theirs: foe.marks,
+                amount: Math.round(usable.find(x => x.name === planned)?.d || 0) || null
+            };
+            function choose(x, reason, line) {
+                if (x) {
+                    row.pick = x.name;
+                    row.amount = Math.round(x.d) || null;
+                    row.basis = x.source;
+                }
+                row.why = reason;
+                if (line) row.path = line;
+                return {
+                    row,
+                    skill: x?.skill
+                };
+            }
+            if (kind === 'Classic') return choose(null, 'Classic · observe only');
+            if (!usable.length || bar > 100 || focusMax() !== 100 || tok > TOKEN_CAP || !c.own || !c.enemy || foe.block || value(c.me.advanced_resource, c.ally.advanced_resource, c.me.resource, c.ally.resource) == null) return choose(null, 'Incomplete or protected · Classic');
+            const kill = usable.filter(x => x.safe).sort((a, b) => a.cost - b.cost || b.d - a.d)[0];
+            if (kill) return choose(kill, 'Finisher · estimated without crit');
+            if (!m.unit && !usable.some(x => x.d > 0)) return choose(null, 'Learning · no damage sample');
+            // Use this duel's observed critical multipliers. Include misses in the
+            // denominator and keep true criticals distinct from guaranteed damage.
+            if (m.local && threat.criticalPeak + me.dot >= initial.h && threat.criticalPeak > 0 && !foe.block && !(foe.ward && !foe.shield)) {
+                const ratios = [];
+                for (const hit of active.rec.hits.filter(h => h.mine && !h.loss && !h.pre?.altered && h.crit !== 'unknown')) {
+                    const baseline = m.power.find(p => p.name === hit.name);
+                    if (!baseline?.known || !baseline.n) continue;
+                    ratios.push(['crit', 'true'].includes(hit.crit) ? hit.d / (baseline.n * (hit.full ? 1.4 : 1)) : 0);
+                }
+                const threshold = c.enemy + m.recHeal;
+                const candidates = usable.filter(p => p.known && p.self < initial.h && p.d > 0 && p.name !== AS).map(p => {
+                    const passing = ratios.filter(r => r > 1 && (p.d + foe.shield) * r - foe.shield >= threshold).length;
+                    return {
+                        p,
+                        passing
+                    };
+                }).filter(x => x.passing > 0).sort((a, b) => b.passing - a.passing || b.p.d - a.p.d);
+                if (candidates.length) {
+                    const best = candidates[0];
+                    return choose(best.p, 'Critical finisher possible · ' + best.passing + '/' + ratios.length + ' observed outcomes');
+                }
+            }
+            const previous = active.rec.choices.slice().reverse().find(x => x.turn != null && c.turn != null && x.turn === c.turn - 2);
+            const followUp = previous?.mode === 'Hybrid' && previous.path?.length === 2 && previous.pick === previous.path[0] && !previous.ai && (!previous.actual || previous.actual === previous.pick);
+            const prepare = bar === 75 && (planned === AS || planned === SL);
+            const recurringHeal = planned === SL && m.recHeal > m.unit;
+            if (kind === 'Hybrid' && m.local && (followUp || prepare || recurringHeal)) {
+                const reasons = [];
+                if (followUp) reasons.push('recheck forecast');
+                if (prepare) reasons.push('prepare Overload');
+                if (recurringHeal) reasons.push('recurring heal');
+                const reason = 'Two turns · ' + reasons.join(' + ');
+                const nextTokens = t => Math.min(TOKEN_CAP, t);
+                let best = null,
+                    original = null;
+                for (const first of usable.filter(p => p.n)) {
+                    const reply = threat.amount * (first.name === ED && !foe.rupture ? .85 : 1) * (first.name === AS ? 1.45 : 1) + me.dot;
+                    if (initial.h <= first.self + reply) continue;
+                    const next = {
+                        ...initial,
+                        sac: first.name === AS ? 1 : 0,
+                        t: nextTokens(tok - first.cost + (first.cost === 0 ? 3 : 0)),
+                        b: bar === 100 ? restart : bar + 25,
+                        rupture: first.name === ED ? 2 : Math.max(0, foe.rupture - 1),
+                        shield: Math.max(0, -damage(first, initial))
+                    };
+                    next.ward = next.shield > 0;
+                    const explosion = first.name === MS ? m.unit * 3 * (bar === 100 ? 2 : 1) : 0;
+                    const immediate = first.d * m.accuracy - m.recHeal;
+                    for (const second of options.filter(p => p.n && p.name !== AS && available(p, next.t, next.b))) {
+                        const later = Math.max(0, damage(second, next)) * m.accuracy - m.recHeal;
+                        const secondBlast = (followUp || planned === AS) && second.name === MS && initial.h > first.self + second.self + 2 * reply ? .75 * m.unit * 3 * (next.b === 100 ? 2 : 1) * m.accuracy : 0;
+                        const score = immediate - first.self + .90 * (later + explosion * m.accuracy + secondBlast - second.self);
+                        const candidate = {
+                            first,
+                            second,
+                            score
+                        };
+                        if (!best || score > best.score) best = candidate;
+                        if (first.name === planned && (!original || score > original.score)) original = candidate;
+                    }
+                }
+                if (best && best.first.name !== planned && (!original || best.score > original.score + m.unit * .35)) return choose(best.first, reason, [best.first.name, best.second.name]);
+                if (best && (followUp || prepare) && risk < initial.h && best.first.name === planned) return choose(best.first, reason, [best.first.name, best.second.name]);
+            }
+            if (danger) {
+                const max = usable.filter(x => x.name !== AS && x.d > 0 && x.self < initial.h).sort((a, b) => b.d - a.d)[0];
+                if (max) {
+                    const protect = usable.find(p => p.name === ED && p.d > 0 && threat.amount * .85 + me.dot + p.self < initial.h);
+                    if (max.d < c.enemy && protect && risk >= initial.h && !foe.rupture) return choose(protect, 'Survival · reduce next hit');
+                    return choose(max, 'Danger · strongest direct hit');
+                }
+            }
+            if (kind === 'Hybrid') return choose(null, 'Build · no clear override');
+            // Predict four own actions with a possible enemy reply between each.
+            // Replan every turn. Future buffs, enemy actions and attack order are
+            // hypotheses. Never use speculative damage as a new training sample.
+            if (!m.unit) return choose(null, 'Learning · need a base hit');
+            const blast = median(active.rec.lines.map(x => value(x.msg.match(/Meteor Sigil delayed explosion hits .+? for ([\d,]+) damage/i)?.[1])).filter(Boolean)) || m.unit * 3;
+            const time = Date.now();
+            let nodes = 0,
+                best = null;
+            function advance(s, p, depth) {
+                const x = damage(p, s);
+                const z = {
+                    ...s,
+                    t: Math.min(TOKEN_CAP, s.t - p.cost + (p.cost === 0 ? 3 : 0)),
+                    b: s.b >= 100 ? restart : s.b + 25,
+                    shield: Math.max(0, -x),
+                    h: s.h - p.self,
+                    e: s.e - Math.max(0, x),
+                    sac: p.name === AS ? 1 : 0,
+                    debuff: Math.max(0, s.debuff - 1),
+                    rupture: p.name === ED ? 2 : Math.max(0, s.rupture - 1)
+                };
+                z.ward = z.shield > 0;
+                if (z.h <= 0 || z.e <= 0) return z;
+                z.e += m.recHeal;
+                if (!depth) z.e -= foe.dot;
+                if (z.e <= 0) return z;
+                const reply = m.danger(s.et, s.eb);
+                if (m.enemyHeal > 0 && s.et != null && s.et >= 5 && z.e < c.enemy * .78) {
+                    z.e += m.enemyHeal;
+                    z.et -= 5;
+                } else {
+                    z.h -= reply.amount * (s.rupture || p.name === ED ? .85 : 1) * (p.name === AS ? 1.45 : 1);
+                    if (z.et != null && reply.price != null) z.et = Math.min(TOKEN_CAP, z.et - reply.price + (reply.price === 0 ? 3 : 0));
+                }
+                if (s.eb != null) z.eb = s.eb >= 100 ? 25 : s.eb + 25;
+                if (!depth) z.h -= me.dot;
+                if (z.h > 0 && p.name === MS) z.e -= blast * (s.b >= 100 ? 2 : 1);
+                return z;
+            }
+            const scale = Math.max(c.enemy, m.unit * 8, 1);
+            function search(s, depth, path, first, score) {
+                if (++nodes > 3800 || nodes % 32 === 0 && Date.now() - time > 22) {
+                    nodes = 3801;
+                    return;
+                }
+                const pool = depth === 0 ? usable : options;
+                for (const p of pool) {
+                    if (!available(p, s.t, s.b) || !p.n || p.name === AS && (s.b !== 75 || s.t < 15 || m.danger(s.et, s.eb).amount * 1.6 >= s.h)) continue;
+                    const z = advance(s, p, depth);
+                    const seq = path.concat(p.name),
+                        head = first || p;
+                    let v = score + (s.e - Math.max(0, z.e) - .28 * (s.h - z.h)) * Math.pow(.86, depth);
+                    if (p.name === AS) v -= m.unit * 2;
+                    if (z.h <= 0) v -= scale * 2;else if (z.e <= 0) v += scale * (3 - .45 * depth);else if (depth < 3) {
+                        search(z, depth + 1, seq, head, v);
+                        continue;
+                    } else v += Math.min(15, z.t) * m.unit * .15;
+                    if (!best || v > best.v) best = {
+                        v,
+                        seq,
+                        head
+                    };
+                }
+            }
+            search(initial, 0, [], null, 0);
+            return best ? choose(best.head, 'Adaptive · ' + m.evidence, best.seq) : choose(null, 'No complete forecast · Classic');
+        }
+        function pick(original) {
+            try {
+                const c = observe(true);
+                if (!c || !original?.skill || !c.own || !c.enemy || flag(c.m.ended)) return original;
+                // Keep the original refusal/retry handling for this same turn.
+                if (refusedThisTurn.size && refusedThisTurn.has(String(original.skill.id))) return original;
+                const prev = active.rec.choices;
+                const result = decide(c, original, mode());
+                const row = result.row;
+                if (row.turn == null || !prev.length || prev[prev.length - 1].turn !== row.turn || prev[prev.length - 1].pick !== row.pick) {
+                    prev.push(row);
+                    if (prev.length > 120) prev.shift();
+                    active.dirty = true;
+                }
+                lastProblem = '';
+                draw();
+                if (result.skill && result.skill !== original.skill && result.skill.name !== original.skill.name) return {
+                    skill: result.skill,
+                    note: row.why + ' · ' + row.pick + ' over ' + row.plan
+                };
+            } catch (err) {
+                problem(err);
+            }
+            return original;
+        }
+        // A cost match alone cannot identify two spells with the same price.
+        // Confirm only a new attack from this player, matched to this turn.
+        function beforeCast() {
+            try {
+                if (!active || location.pathname !== '/pvp_battle.php' || playSet() !== 'solo' || detectClass() !== 'grandmage') return null;
+                return {
+                    rec: active.rec,
+                    at: active.rec.hits.length,
+                    choice: active.rec.choices[active.rec.choices.length - 1]
+                };
+            } catch {
+                return null;
+            }
+        }
+        function mismatch(ref) {
+            if (!ref || !ref.choice || ref.choice.mode === 'Classic') return false;
+            try {
+                const c = observe(true);
+                if (!c || ref.rec !== active.rec || ref.rec.hits.length <= ref.at) return false;
+                const row = ref.choice;
+                return !!(row.actual && (row.ai || names.includes(row.actual) && norm(row.pick) !== norm(row.actual)));
+            } catch {
+                return false;
+            }
+        }
+        const msg = x => x.ai ? 'Game AI' : x.actual && norm(x.pick) !== norm(x.actual) ? 'Different move' : x.actual ? 'Observed' : 'Requested';
+        function report(r, rawOnly = false) {
+            const out = ['Grand Mage Solo · ' + r.id + ' · ' + r.foe + ' · ' + r.result];
+            const lines = r.lines.map(x => (x.at ? x.at + '  ' : '') + x.msg);
+            if (!rawOnly) {
+                out.push('', 'Decisions · damage estimates exclude crits and delayed hits');
+                for (const x of r.choices) {
+                    out.push('Turn ' + (x.turn ?? '?') + ' · ' + x.mode + ' · ' + x.why, 'HP ' + fmt(x.own) + ' vs ' + fmt(x.enemy) + ' | Tokens ' + fmt(x.tokens) + ' vs ' + fmt(x.enemyTokens) + ' | Charge ' + fmt(x.charge) + ' vs ' + fmt(x.enemyBar), 'Plan ' + x.plan + ' → ' + x.pick + ' | Est. ' + fmt(x.amount) + ' | Threat ' + fmt(x.threat) + ' | Heal / hit ' + fmt(x.heal), msg(x) + ' · ' + (x.actual || x.pick) + ' · ' + fmt(x.damage) + ' | Normal base ' + fmt(x.base) + ' (' + x.samples + ' samples)');
+                    if (x.ours.length || x.theirs.length) out.push('Effects · self ' + (x.ours.join(', ') || '—') + ' | enemy ' + (x.theirs.join(', ') || '—'));
+                    if (x.accuracy != null) out.push('Estimated hit chance ' + Math.round(x.accuracy * 100) + '% · largest affordable hit seen ' + fmt(x.peak));
+                    if (x.path) out.push('Forecast · ' + x.path.join(' → '));
+                    out.push('');
+                }
+                const groups = new Map();
+                for (const h of r.hits.filter(h => h.mine && !h.loss)) {
+                    const k = [h.name, h.full ? 'Overload' : 'base', h.crit, h.pre?.altered ? 'modified' : ''].filter(Boolean).join(' · ');
+                    if (!groups.has(k)) groups.set(k, []);
+                    groups.get(k).push(h.d);
+                }
+                if (groups.size) out.push('Observed damage · median', ...Array.from(groups, ([k, v]) => k + '  ' + fmt(median(v)) + '  (n=' + v.length + ')'), '');
+            }
+            if (lines.length) out.push('Battle Logs · captured feed', ...lines);
+            if (!lines.length || !rawOnly) out.push('', 'Recorded attacks · structured or feed data', ...r.hits.map(h => (h.mine ? 'Dealt' : 'Taken') + ' · ' + h.name + ' · ' + fmt(h.d) + ' · ' + (h.loss ? 'HP loss' : h.crit) + (h.full ? ' · Overload' : '') + (h.ai ? ' · Game AI' : '') + (h.self != null ? ' · Return ' + fmt(h.self) : '')));
+            if (!r.hits.length && !lines.length) out.push('Waiting for visible battle entries.');
+            return out.join('\n');
+        }
+        const make = (tag, text, css) => {
+            const node = document.createElement(tag);
+            if (text != null) node.textContent = text;
+            if (css) node.style.cssText = css;
+            return node;
+        };
+        function records() {
+            if (active && !isLobby()) return [active.rec, ...history].slice(0, KEEP);
+            return validBook(lobbyKey());
+        }
+        function journal() {
+            observe(true);
+            const list = records();
+            const old = document.getElementById(UI + 'Journal');
+            if (old) old.remove();
+            const overlay = make('div', null, 'position:fixed;inset:0;z-index:100009;background:#050914ca;display:grid;place-items:center;padding:10px;color:#e5edf7;font:13px/1.5 system-ui;');
+            overlay.id = UI + 'Journal';
+            const card = make('div', null, 'box-sizing:border-box;width:min(720px,95vw);max-height:93vh;overflow:auto;background:#111a29;border:1px solid #495675;border-radius:16px;padding:16px;box-shadow:0 12px 64px #0009;');
+            card.setAttribute('role', 'dialog');
+            card.setAttribute('aria-label', 'Grand Mage history');
+            const control = 'padding:7px 10px;border:1px solid #42506a;background:#202d42;color:#eaf1ff;border-radius:7px;cursor:pointer;font:600 12px system-ui;';
+            const head = make('div', null, 'display:flex;align-items:center;justify-content:space-between;gap:8px;');
+            const close = make('button', 'Close', control);
+            close.type = 'button';
+            close.onclick = () => overlay.remove();
+            head.append(make('strong', 'Grand Mage · Solo history', 'color:#ffcb6b;font-size:16px;'), close);
+            const select = make('select', null, control + 'display:block;width:100%;margin:12px 0;');
+            for (let i = 0; i < list.length; i++) {
+                const m = list[i];
+                select.add(new Option('#' + m.id + '  ·  ' + m.foe + '  ·  ' + m.result + '  ·  ' + m.choices.length + ' decisions', String(i)));
+            }
+            const ta = make('textarea', null, 'box-sizing:border-box;display:block;width:100%;height:min(52vh,510px);resize:vertical;white-space:pre-wrap;background:#070e1b;color:#daedff;border:1px solid #384968;border-radius:8px;padding:12px;font:12px/1.6 monospace;');
+            ta.readOnly = true;
+            ta.setAttribute('aria-label', 'Battle log snapshot');
+            const foot = make('div', null, 'display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px');
+            const copy = make('button', 'Copy log', control + 'background:#f4bd55;color:#161b29;'),
+                detail = make('button', 'Show feed only', control);
+            const notice = make('span', '', 'font-size:11px;color:#80ddcc;');
+            copy.type = 'button';
+            detail.type = 'button';
+            let raw = false;
+            const update = () => {
+                const r = list[Number(select.value)];
+                ta.value = r ? report(r, raw) : 'No Grand Mage Solo matches recorded in this tab yet.';
+                ta.scrollTop = 0;
+                notice.textContent = '';
+                copy.disabled = detail.disabled = !r;
+                detail.textContent = raw ? 'Show decisions too' : 'Show feed only';
+            };
+            select.onchange = update;
+            detail.onclick = () => {
+                raw = !raw;
+                update();
+            };
+            copy.onclick = async () => {
+                let ok = false;
+                try {
+                    await navigator.clipboard.writeText(ta.value);
+                    ok = true;
+                } catch {
+                    ta.focus();
+                    ta.select();
+                    try {
+                        ok = document.execCommand('copy');
+                    } catch {}
+                }
+                notice.textContent = ok ? 'Copied' : 'Text selected · copy manually';
+            };
+            update();
+            foot.append(copy, detail, notice);
+            card.append(head, select, ta, foot, make('div', 'Local snapshots · up to 12 matches per player, last 360 feed lines per match.', 'font-size:11px;color:#a6b3cd;margin-top:10px'));
+            overlay.appendChild(card);
+            overlay.onclick = ev => {
+                if (ev.target === overlay) overlay.remove();
+            };
+            overlay.onkeydown = ev => {
+                if (ev.key === 'Escape') overlay.remove();
+            };
+            document.documentElement.appendChild(overlay);
+            close.focus();
+        }
+        function draw() {
+            const box = document.getElementById(UI + 'Why');
+            if (!box) return;
+            const r = active?.rec,
+                x = r?.choices[r.choices.length - 1],
+                kind = mode();
+            let line = kind === 'Classic' ? 'Original build · learning on' : kind === 'Hybrid' ? 'Build + finishers and survival' : 'Four-turn forecast · experimental';
+            if (x && x.mode === kind) {
+                line = x.why + '\n' + (x.plan === x.pick ? x.pick : x.plan + ' → ' + x.pick) + ' · ~' + fmt(x.amount) + ' dmg\n' + 'Enemy HP ' + fmt(x.enemy) + ' · Risk ' + (x.threat ? fmt(x.threat) : '—');
+                if (x.actual && (x.actual !== x.pick || x.ai)) line += '\n' + msg(x) + ' · ' + x.actual;
+                if (x.path) line += '\n' + x.path.join(' → ');
+            }
+            if (r?.hits.length) line += '\nRecorded hits · ' + r.hits.filter(h => h.mine).length + ' dealt / ' + r.hits.filter(h => !h.mine).length + ' taken';
+            if (lastProblem) line = lastProblem;
+            if (storageIssue || active && !active.who) line += '\nHistory in memory only';
+            if (box.textContent !== line) box.textContent = line;
+        }
+        function section() {
+            const box = make('div', null, 'background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px;margin-bottom:8px;');
+            const top = make('div', null, 'display:flex;justify-content:space-between;align-items:center;gap:5px;flex-wrap:wrap;');
+            const s = make('select', null, 'max-width:100%;font-size:11px;padding:4px;');
+            s.id = UI + 'Strategy';
+            s.setAttribute('aria-label', 'Grand Mage Solo strategy');
+            for (const k of modes) s.add(new Option(k, k));
+            s.value = mode();
+            s.onchange = () => {
+                lsSet(MODE, s.value);
+                draw();
+                refreshPanelIfNeeded(true);
+            };
+            const h = make('strong', 'GM · SOLO', 'color:var(--accent2);font:700 11px var(--mono);letter-spacing:.08em;');
+            h.title = 'Grand Mage Solo only. Smart modes can choose any usable Grand Mage skill. Classic follows the original setup.';
+            top.append(h, s);
+            const why = make('div', null, 'color:var(--text);font-size:11px;line-height:1.45;overflow-wrap:anywhere;white-space:pre-line;margin:5px 0;');
+            why.id = UI + 'Why';
+            const button = make('button', 'History  ·  Copy battle log', 'width:100%;padding:5px;font-size:11px;');
+            button.id = UI + 'History';
+            button.type = 'button';
+            button.onclick = journal;
+            box.append(top, why, button);
+            return box;
+        }
+        function visible() {
+            return isLobby() ? classKey() === 'grandmage' : detectClass() === 'grandmage' && detectBattleType() === 'solo' && playSet() === 'solo' && location.pathname === '/pvp_battle.php';
+        }
+        return {
+            observe,
+            pick,
+            beforeCast,
+            mismatch,
+            save,
+            section,
+            draw,
+            visible
+        };
+    })();
+
+    // =====================================================================
+    // v4.0 AUTO PLANNER - no builds needed. Every move is planned from the game's own skill numbers
+    // (tooltips: "xN normal PvP damage"), your crit stats (stats card) and your 1x hit, learned from your
+    // battle log. Order each turn:
+    //  1) GUARANTEED KILL: if non-crit damage can kill the target within 3 turns, play that plan.
+    //  2) Archer vs Cleric: Starshot on every full bar, Slash otherwise (your rule).
+    //  3) Solo: the fewest turns in which expected damage kills the enemy's real HP (+10% spare); re-planned
+    //     every turn. Party: the most expected damage over the next turns, area skills x living enemies.
+    //  "For N turns" effects (marks, Seal, Brand, Rupture, Condemn, Bloom poison, Blood Pact) are counted on
+    //  your NEXT hit only - a safe under-estimate. Skills whose PvP numbers aren't known are never planned.
+    // =====================================================================
+    const archer = (() => {
+        const ROOT = NS + ':archer33:';
+        const AUTO = new Set(['archer', 'assassin', 'hunter', 'berserker', 'paladin', 'warrior', 'saint', 'inquisitor', 'cleric', 'grandmage', 'magicknight', 'mage']);
+        const HUNTERS = new Set(['archer', 'assassin', 'hunter']);
+        const FULLX = { archer: 1.35, grandmage: 1.40, magicknight: 1.35 };   // full bar final damage: Perfect Focus / Arcane Overload / Runic Momentum
+        const MARKS = { poison: 0, mark: 0.25, rupture: 0.20, brand: 0.25, seal: 0.32, pact: 0.10, condemn: 0.20, sac: 0.16 };
+        const T = {
+            'slash': { x: 1 }, 'power slash': { x: 10 },                      // Power Slash ~10x (estimate)
+            'back stab': { x: 4 }, 'killer instinct': { x: 6, ki: 1 },
+            'deadeye release': { x: 12, deadeye: 1 }, 'poison bloom': { x: 16, applies: 'poison' },
+            'black sky volley': { x: 20, rain: 1 }, 'piercing starshot': { x: 24, xParty: 20, cp: 0.35, cm: 0.6, cmPois: 0.4 },
+            'venom rend': { x: 0, pct: 0.03, pctPois: 0.06 }, 'death mark': { x: 12, applies: 'mark' },
+            'final wish': { x: 30, cp: 0.40, cm: 1.0, pctPoisAdd: 0.05 },
+            'ironclad strike': { x: 6 }, 'warrior aura': { x: 6 }, 'blood pact': { x: 5, applies: 'pact' }, 'taunt': { x: 10 },
+            'radiant guard': { x: 12 }, 'judgment bash': { x: 8 }, 'aegis intervention': { x: 9 }, 'sanctified verdict': { x: 24 },
+            'skullsplitter': { x: 13, fullBonus: 0.4 }, 'rampage howl': { x: 20 }, 'ragnarok cleave': { x: 25, alwaysCrit: 1 },
+            'judgment seal': { x: 4, applies: 'seal' },
+            // Mage base + Grand Mage + Magic Knight
+            'fireball': { x: 8, splash: 0.10 }, 'arcane sacrifice': { x: 2, applies: 'sac' },
+            'meteor sigil': { x: 9, delayed: 3 }, 'mana collapse': { x: 20 }, 'elemental dominion': { x: 12, applies: 'rupture' },
+            'astral cataclysm': { x: 10, aoe: 1, debuffBonus: 0.5 },
+            'runebound slash': { x: 9 }, 'spellbreaker cut': { x: 12 }, 'mirror aegis': { x: 15 }, 'eclipse sever': { x: 24 * 1.35 },
+            'blessed recovery': { x: 12 }, 'divine barrier': { x: 18 }, 'heaven mercy': { x: 24 },
+            'brand of guilt': { x: 12, applies: 'brand' }, 'purifying flame': { x: 18 }, 'confession breaker': { x: 12 },
+            'final sentence': { x: 24, perDebuff: 0.30 },
+        };
+        let why = '', unit = 0, rains = { match: null, turns: [] };
+        const cls = () => (liveSkills().length ? detectClass() : classKey()) || '';
+        // v4.1: 'Adapted autoplay' (this planner) or 'My own sequence' (builds + ticked list, as before 4.0)
+        const ownMode = () => lsGet(NS + ':playMode', 'auto') === 'own';
+        const supported = () => AUTO.has(cls());
+        const handlesClass = () => supported() && !ownMode();
+        const visible = () => !ownMode() && (isLobby() ? AUTO.has(classKey()) : (pageReady() && AUTO.has(detectClass()) && location.pathname === '/pvp_battle.php'));
+        const active = () => visible() && !isLobby();
+        const cfg = () => {
+            const c = lsGet(ROOT + 'cfg', {}) || {};
+            const num = (v, d, lo, hi) => { const n = Number(v); return Number.isFinite(n) && n >= lo && n <= hi ? n : d; };
+            return { crit: num(c.crit, 25, 0, 100) / 100, mult: num(c.mult, 1.5, 1, 10), proc: num(c.proc, 10, 0, 100) / 100 };
+        };
+        const livingFoes = () => { try { return Object.values(stateData.teams.enemy.players_by_num || {}).filter(u => u && u.alive !== false && !(u.hp != null && Number(u.hp) <= 0) && (u.key || u.username)); } catch { return []; } };
+        function foe() {
+            const all = livingFoes();
+            try { if (typeof selectedTargetKey !== 'undefined' && selectedTargetKey) { const t = all.find(u => String(u.key) === String(selectedTargetKey)); if (t) return t; } } catch {}
+            return all[0] || null;
+        }
+        const poisoned = (u) => { try { return /poison/i.test(String(u.effect_badge || '') + ' ' + JSON.stringify(u.effects || '')); } catch { return false; } };
+        const numv = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
+        // remember the mark your last move put on the target (Brand, Seal, Death Mark, Rupture, Bloom, Pact, Condemn)
+        let lastPick = null, lastMove = null;
+        function played(name, turn) {   // 4.1.7.2: turn = the turn it was played on (the counter may already have moved on)
+            if (rains.match !== matchKey()) rains = { match: matchKey(), turns: [] };
+            const t = turn !== undefined ? turn : turnNo();
+            const row = T[norm(name)] || {};
+            lastMove = { match: matchKey(), turn: t, applies: row.applies || null,
+                condemn: cls() === 'inquisitor' && !!lastPick && norm(lastPick.name) === norm(name) && lastPick.f0 >= 100 && row.x > 0 };
+            if (norm(name) === 'black sky volley' && t != null) rains.turns.push(t);
+        }
+        function activeRains() {
+            if (rains.match !== matchKey()) return [0, 0];
+            const t = turnNo(); if (t == null) return [0, 0];
+            return [rains.turns.includes(t - 1) ? 1 : 0, rains.turns.includes(t - 2) ? 1 : 0];
+        }
+        // your "1x" (non-crit, no full bar) from YOUR battle-log lines; the lowest value wins (safe)
+        let unitAt = 0;
+        function learnUnit(c) {
+            if (Date.now() - unitAt < 1500) return;
+            unitAt = Date.now();
+            try {
+                const me = myUnit(), name = String((me && me.username) || '').trim(); if (!name) return;
+                const texts = [];
+                try {
+                    const log = typeof logDetailsMap !== 'undefined' ? logDetailsMap : null;
+                    if (log) for (const e of (log instanceof Map ? Array.from(log.values()) : Object.values(log)).slice(-120)) {
+                        const t = e && (e.message || e.text || e.log_text || e.log_message || e.content || e.msg);
+                        if (typeof t === 'string') texts.push(t);
+                    }
+                } catch {}
+                if (texts.length < 3) texts.push(...String(document.body.innerText || '').slice(-60000).split('\n'));
+                const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const re = new RegExp('^\\s*' + esc + ' used (.+?) on .+? - dealt ([\\d,.]+) damage(.*)$', 'i');
+                const samples = [];
+                for (const line of texts) {
+                    const mm = String(line).match(re); if (!mm) continue;
+                    const sk = norm(mm[1]), row = T[sk];
+                    if (!row || !row.x || row.ki || row.cp || row.alwaysCrit || row.fullBonus || row.pct || row.splash || row.aoe || sk === 'eclipse sever') continue;
+                    const d = Number(mm[2].replace(/[.,]/g, '')); if (!(d > 0)) continue;
+                    const rest = mm[3] || '';
+                    const full = /perfect focus/i.test(rest) ? 1.35 : 1;
+                    const crit = /^\s*\(critical\)/i.test(rest);
+                    const bonus = sk === 'deadeye release' ? Number((rest.match(/\+(\d+)% crit damage/i) || [0, 0])[1]) / 100 : 0;
+                    samples.push(d / (row.x * full * (crit ? c.mult + bonus : 1)));
+                }
+                // v4.0.4: poison chance = 10% (Poisoner's Instinct) + every "+X% poison proc chance" in your attack breakdowns
+                try {
+                    if (HUNTERS.has(cls())) {
+                        const log = typeof logDetailsMap !== 'undefined' ? logDetailsMap : null;
+                        const ents = log ? (log instanceof Map ? Array.from(log.values()) : Object.values(log)) : [];
+                        for (let i = ents.length - 1; i >= 0 && i >= ents.length - 80; i--) {
+                            const j = JSON.stringify(ents[i] || '');
+                            if (!/poison proc chance/i.test(j) || j.indexOf(name) < 0) continue;
+                            let sum = 10;
+                            for (const mm2 of j.matchAll(/\+(\d+(?:\.\d+)?)% poison proc chance/gi)) sum += Number(mm2[1]);
+                            const all = lsGet(ROOT + 'cfg', {}) || {};
+                            if (all.proc !== sum) { all.proc = sum; all.procAuto = { at: Date.now() }; lsSet(ROOT + 'cfg', all); }
+                            break;
+                        }
+                    }
+                } catch {}
+                if (samples.length) unit = Math.min(...samples.slice(-8));
+                try {   // v4.0.6: your real Volley rain tick (weapons like Seleneion change it)
+                    const u0 = unit > 0 ? unit : Number(lsGet(ROOT + 'unit', 0));
+                    if (u0 > 0 && cls() === 'archer') {
+                        const ticks = [];
+                        for (const line of texts) { const mr = String(line).match(/arrow rain hits .+? for ([\d,.]+) damage/i); if (mr) ticks.push(Number(mr[1].replace(/[.,]/g, '')) / u0); }
+                        if (ticks.length) lsSet(ROOT + 'rainX', Math.round(Math.min(...ticks) * 100) / 100);
+                    }
+                } catch {}
+                if (samples.length) {
+                    lsSet(ROOT + 'unit', Math.round(unit));
+                    // v4.0.3: remember this battle's 1x hit with its date, to show your growth over time
+                    try {
+                        const hist = lsGet(ROOT + 'hist', {}) || {}, mk = matchKey();
+                        hist[mk] = { at: (hist[mk] && hist[mk].at) || Date.now(), u: Math.round(unit) };
+                        const keys = Object.keys(hist).sort((a, b) => hist[a].at - hist[b].at);
+                        while (keys.length > 400) delete hist[keys.shift()];
+                        lsSet(ROOT + 'hist', hist);
+                    } catch {}
+                }
+            } catch {}
+        }
+        // ---- the planner: forward search over your next turns (tokens, marks, Volley rain) ----
+        function makeCtx(party) {
+            const c = cfg(), k = cls(), enemy = foe(), me = myUnit() || {};
+            const hunter = HUNTERS.has(k);
+            const skills = usableSkills(liveSkills()).filter(s => T[norm(s.name)] && !refusedThisTurn.has(String(s.id)));
+            const opt = skills.map((s, i) => { const r = T[norm(s.name)]; return { i, s, r, x: party && r.xParty ? r.xParty : r.x, cost: Number(s.cost || 0), full: Number(s.requires_full_resource || 0) > 0 }; });
+            const marksUsed = [...new Set(opt.map(o => o.r.applies).filter(Boolean).concat(k === 'inquisitor' ? ['condemn'] : []))];
+            const base = usesBaseTurns();
+            const hpNow = numv(me.hp), hpMax = numv(me.hp_max);
+            return {
+                c, k, hunter, opt, marksUsed, base, party,
+                N: party ? Math.max(1, livingFoes().length) : 1,
+                Q: hunter ? 1 - Math.pow(1 - c.proc, 3) : 0,
+                tok: tokensNow(), f0: base ? 0 : focusNow(),
+                pois0: enemy ? poisoned(enemy) : false,
+                shield0: enemy ? (numv(enemy.shield) || 0) > 0 : false,
+                hp: enemy ? numv(enemy.hp) : null, maxHP: enemy ? numv(enemy.hp_max) : null,
+                berserk: k === 'berserker' && hpNow != null && hpMax ? 1 + Math.max(0, 1 - hpNow / hpMax) : 1,
+                // Volley rain per tick in 1x units: learned from your log, else your weapon, else the tooltip (1x normal = 2 units)
+                rainX: Number(lsGet(ROOT + 'rainX', 0)) || ((lsGet(ROOT + 'cfg', {}) || {}).rainWeapon === 'seleneion' ? 6 : 2),
+                // enemy dodge: Assassin Evasion Instinct = 20% + Speed Energy / 5
+                evade: enemy && /assassin/i.test(String(enemy.advanced_class_slug || '')) ? Math.min(0.95, 0.20 + (numv(enemy.advanced_resource) || 0) / 500) : 0,
+            };
+        }
+        function hit(ctx, o, bar, marks, pois, first, floor) {
+            const { c, k } = ctx, r = o.r, full = bar >= 100 && !ctx.base;
+            const has = (m) => ctx.marksUsed.includes(m) && (marks >> ctx.marksUsed.indexOf(m)) & 1;
+            let mult = (full ? (FULLX[k] || 1) : 1) * (full && k === 'assassin' ? 2 : 1) * (full && r.fullBonus ? 1 + r.fullBonus : 1) * ctx.berserk;
+            let debuffs = pois ? 1 : 0;
+            for (const m of ctx.marksUsed) if (has(m)) {
+                if (m !== 'poison' && m !== 'pact' && m !== 'sac') debuffs++;
+                if (m === 'rupture' && (norm(o.s.name) === 'slash' || norm(o.s.name) === 'power slash')) continue;
+                mult *= 1 + MARKS[m];
+            }
+            if (r.perDebuff) mult *= 1 + r.perDebuff * debuffs;
+            if (r.debuffBonus && debuffs > 0) mult *= 1 + r.debuffBonus;
+            if (r.splash && ctx.N > 1) mult *= 1 + r.splash * (ctx.N - 1);
+            if (first && ctx.shield0 && norm(o.s.name) === 'mana collapse') mult *= 1.35;
+            let x = o.x * mult;
+            let p = c.crit + (r.cp || 0), m = c.mult + (r.cm || 0);
+            if (r.deadeye) { p += bar / 500; m += bar / 100; }
+            if (r.ki) m += pois ? 1.5 : 1.0;
+            if (r.cmPois && pois) m += r.cmPois;
+            if (has('mark') && pois) m += 0.5;
+            if (r.alwaysCrit) p = 1;
+            p = Math.min(1, p);
+            if (floor === 'parts') return { x: r.alwaysCrit ? x * c.mult : x, xc: r.alwaysCrit ? x * c.mult : x * m, p: r.alwaysCrit ? 1 : p, ev: ctx.evade || 0 };
+            let d = floor ? (r.alwaysCrit ? x * c.mult : x) : x * ((1 - p) + p * m);
+            if (ctx.evade) d *= floor ? 0 : 1 - ctx.evade;   // a dodged hit deals nothing - never 'guaranteed' vs an evader
+            const u = unit > 0 ? unit : 0;
+            if (u && ctx.maxHP) {
+                if (r.pct) d += ctx.maxHP * (pois ? r.pctPois : r.pct) / u;
+                if (r.pctPoisAdd && pois) d += ctx.maxHP * r.pctPoisAdd / u;
+            }
+            return d;
+        }
+        // returns per turn t: { best, first } = most damage reachable within t+1 turns, and the first move for it
+        // v4.0.11: chance that a move kills THIS turn (counts crits): 1 if a non-crit already kills, crit chance if only a crit does
+        function killNowChance(ctx, hp) {
+            let best = null;
+            const [R1, R2] = ctx.k === 'archer' ? activeRains() : [0, 0];
+            for (const o of ctx.opt) {
+                if (!canAfford(o.s) || (o.full && ctx.f0 < 100) || o.x <= 0) continue;
+                const q = hit(ctx, o, ctx.f0, 0, ctx.pois0 ? 1 : 0, true, 'parts');
+                const extra = (R1 + R2 + (o.r.rain ? 1 : 0)) * (ctx.rainX || 0) * (o.r.aoe ? 1 : 1);
+                const need = hp * 1.02 / unit;
+                let pk = q.x + extra >= need ? 1 : q.xc + extra >= need ? q.p : 0;
+                pk *= 1 - q.ev;
+                if (pk > 0 && (!best || pk > best.pk || (pk === best.pk && q.xc > best.xc))) best = { o, pk, xc: q.xc };
+            }
+            return best;
+        }
+        const LEAN = new Set(['back stab', 'killer instinct', 'power slash']);
+        function plan(ctx, H, floor) {
+            const nb = ctx.marksUsed.length, MS = 1 << nb, RS = ctx.k === 'archer' ? 4 : 1, S = 41 * MS * RS;
+            const bars = [ctx.f0]; for (let i = 1; i < H; i++) bars.push(ctx.base ? 0 : nextBar(bars[i - 1]));
+            const [R1, R2] = ctx.k === 'archer' ? activeRains() : [0, 0];
+            const idx = (t, mk, r) => (t * MS + mk) * RS + r;
+            let F = new Float64Array(S).fill(-1), FM = new Int16Array(S).fill(-1);
+            let mk0 = 0;
+            if (lastMove && lastMove.match === matchKey() && lastMove.turn != null && lastMove.turn === turnNo() - 1) {
+                if (lastMove.applies && ctx.marksUsed.includes(lastMove.applies)) mk0 |= 1 << ctx.marksUsed.indexOf(lastMove.applies);
+                if (lastMove.condemn && ctx.marksUsed.includes('condemn')) mk0 |= 1 << ctx.marksUsed.indexOf('condemn');
+            }
+            F[idx(Math.max(0, Math.min(40, ctx.tok)), mk0, RS === 4 ? R1 * 2 + R2 : 0)] = 0;
+            const out = [];
+            const poisBit = ctx.marksUsed.indexOf('poison'), condBit = ctx.marksUsed.indexOf('condemn');
+            const starO = ctx.opt.find(o => norm(o.s.name) === 'piercing starshot'), starCost = starO ? starO.cost : null;
+            const volO = ctx.opt.find(o => norm(o.s.name) === 'black sky volley'), volCost = volO ? volO.cost : null;
+            for (let t = 0; t < H; t++) {
+                const G = new Float64Array(S).fill(-1), GM = new Int16Array(S).fill(-1);
+                for (let s = 0; s < S; s++) {
+                    if (F[s] < 0) continue;
+                    const r = s % RS, mk = Math.floor(s / RS) % MS, tok = Math.floor(s / (RS * MS));
+                    const r1 = r >> 1, r2 = r & 1;
+                    // full bar + 15 tokens: one enemy left -> Piercing Starshot; several (Party) -> Black Sky Volley
+                    const bigName = (ctx.N || 1) > 1 ? 'black sky volley' : 'piercing starshot', bigCost = (ctx.N || 1) > 1 ? volCost : starCost;
+                    const starOk = ctx.k === 'archer' && !floor && bars[t] >= 100 && bigCost != null && tok >= bigCost;
+                    for (const o of ctx.opt) {
+                        if (o.cost > tok || (o.full && bars[t] < 100)) continue;
+                        if (t === 0 && !canAfford(o.s)) continue;
+                        // v4.0.9 (Archer): no cheap token-spending hits (Back Stab, Killer Instinct, Power Slash) unless they
+                        // give a guaranteed kill - Slash builds tokens instead. Full bar + 15 tokens = Piercing Starshot.
+                        if (ctx.k === 'archer' && !floor && LEAN.has(norm(o.s.name))) continue;
+                        if (starOk && norm(o.s.name) !== bigName) continue;
+                        const known = (poisBit >= 0 && (mk >> poisBit) & 1) || (t === 0 && ctx.pois0);
+                        let d;
+                        if (known || floor || !ctx.Q) d = hit(ctx, o, bars[t], mk, known ? 1 : 0, t === 0, floor);
+                        else d = ctx.Q * hit(ctx, o, bars[t], mk, 1, t === 0, false) + (1 - ctx.Q) * hit(ctx, o, bars[t], mk, 0, t === 0, false);
+                        const pv = known ? 1 : (floor ? 0 : ctx.Q);
+                        if (RS === 4) d += ctx.N * (r1 + r2 + (o.r.rain ? 1 : 0)) * ctx.rainX * (1 + 0.5 * pv);
+                        if (o.r.aoe) d *= ctx.N;
+                        if (!floor && o.r.delayed) d += o.r.delayed * (bars[t] >= 100 ? 2 : 1);   // Meteor explodes next turn (twice at 100 Charge)
+                        let nmk = 0;
+                        if (o.r.applies && ctx.marksUsed.includes(o.r.applies)) nmk |= 1 << ctx.marksUsed.indexOf(o.r.applies);
+                        if (condBit >= 0 && bars[t] >= 100 && o.x > 0) nmk |= 1 << condBit;
+                        const nt = Math.min(40, tok - o.cost + (o.cost === 0 ? 3 : 0));
+                        const ns = idx(nt, nmk, RS === 4 ? (o.r.rain ? 2 : 0) + r1 : 0);
+                        const v = F[s] + d * (floor ? 1 : Math.pow(0.995, t));   // near-ties: damage now beats the same damage later
+                        if (v > G[ns]) { G[ns] = v; GM[ns] = t === 0 ? o.i : FM[s]; }
+                    }
+                }
+                F = G; FM = GM;
+                let best = -1, first = -1;
+                for (let s = 0; s < S; s++) if (F[s] > best) { best = F[s]; first = FM[s]; }
+                out.push({ best, first });
+            }
+            return out;
+        }
+        // v4.0.7 SURVIVAL: how many of your turns you'll live - your HP / damage taken per round (measured in this
+        // fight from your own HP drops; before that, by enemy class: casters/hunters ~6 turns from full, others ~15).
+        const FAST = /^(grandmage|magicknight|mage|archer|assassin|hunter)$/;
+        let hpLog = { match: null, rows: [] };
+        function survivalTurns(party) {
+            try {
+                const me = myUnit() || {}, hp = numv(me.hp), mx = numv(me.hp_max);
+                if (!(hp > 0) || !(mx > 0)) return 0;
+                const t = turnNo();
+                if (hpLog.match !== matchKey()) hpLog = { match: matchKey(), rows: [] };
+                const last = hpLog.rows[hpLog.rows.length - 1];
+                if (!last || last.t !== t) hpLog.rows.push({ t, hp });
+                const drops = [];
+                for (let i = 1; i < hpLog.rows.length; i++) { const a = hpLog.rows[i - 1], b = hpLog.rows[i]; const turns = Math.max(1, (b.t ?? 0) - (a.t ?? 0)); drops.push(Math.max(0, a.hp - b.hp) / turns); }
+                const recent = drops.slice(-3), avg = recent.length ? recent.reduce((x, y) => x + y, 0) / recent.length : 0;
+                if (avg > 0) return Math.max(1, Math.floor(hp / avg));
+                if (party) return 0;                                   // party: no prior, only what's measured
+                const e = foe(), slug = String((e && (e.advanced_class_slug || e.role)) || '').toLowerCase().replace(/\s+/g, '');
+                const full = FAST.test(slug) ? 6 : 15;
+                return Math.max(1, Math.round(full * hp / mx));
+            } catch { return 0; }
+        }
+        function lean(original) {   // Archer fallback: Slash instead of Back Stab / Killer Instinct / Power Slash
+            try {
+                if (cls() !== 'archer' || !original?.skill || !LEAN.has(norm(original.skill.name))) return original;
+                const sl = usableSkills(liveSkills()).find(s => norm(s.name) === 'slash' && !refusedThisTurn.has(String(s.id)));
+                return sl ? { skill: sl, note: 'Slash (builds tokens)' } : null;   // v4.1.7: no Slash right now -> wait, never a cheap filler
+            } catch { return original; }
+        }
+        function pick(original, inOpening) {
+            try {
+                if (!active() || !original?.skill) return original;
+                // v4.0.13: a refused move (e.g. target just died) is re-planned here (refused skills are left out),
+                // not handed back to the old sequence logic, which picked Back Stab
+                const party = playSet() === 'party';
+                const ctx = makeCtx(party);
+                if (!ctx.opt.length) return lean(original);
+                const byIdx = (i) => ctx.opt.find(o => o.i === i);
+                const go = (o, text) => { lastPick = { name: o.s.name, f0: ctx.f0 }; why = text; if (!previewing) nextWhy = ''; setTimeout(draw, 0); return norm(o.s.name) === norm(original.skill.name) ? { ...original, note: why } : { skill: o.s, note: why }; };
+                learnUnit(ctx.c);
+                if (!(unit > 0)) { const su = Number(lsGet(ROOT + 'unit', 0)); if (su > 0) unit = su; }
+                const hp = ctx.hp;
+                // 1) guaranteed kill THIS turn (non-crit)
+                let fl = null, gt = -1;
+                if (unit > 0 && hp > 0) {
+                    const need = hp * 1.05 / unit;
+                    // v4.0.13: kill checks count damage on THIS target only - not Volley rain / splash on all enemies
+                    const kctx = { ...ctx, N: 1 };
+                    fl = plan(kctx, 3, true);
+                    gt = fl.findIndex(x => x.best >= need);
+                    // v4.1.6 Party, 2+ enemies alive, full bar next turn: if a full-bar Volley next turn still kills him for
+                    // sure, Slash now and wait - same kill, plus full-bar rain on all the others
+                    if (ctx.k === 'archer' && (ctx.N || 1) > 1 && !ctx.base && ctx.f0 < 100 && nextBar(ctx.f0) >= 100) {
+                        const vo = ctx.opt.find(o => norm(o.s.name) === 'black sky volley');
+                        const sl = ctx.opt.find(o => norm(o.s.name) === 'slash' && canAfford(o.s));
+                        if (vo && sl && tokensNow() + 3 >= vo.cost) {
+                            const [R1, R2] = activeRains();
+                            const q = hit({ ...kctx, f0: 100 }, vo, 100, 0, ctx.pois0 ? 1 : 0, true, 'parts');
+                            const rainNext = (R2 + 1) * (ctx.rainX || 0);   // rain still falling next turn + the new Volley's
+                            if ((q.x + rainNext) * (1 - q.ev) >= need)
+                                return go(sl, `Slash now · full-bar Black Sky Volley next turn still kills him (${Math.round(hp / 1000)}K) and rains on all ${ctx.N}`);
+                        }
+                    }
+                    if (gt === 0 && byIdx(fl[0].first)) return go(byIdx(fl[0].first), `Guaranteed kill now · ${byIdx(fl[0].first).s.name} (enemy ${Math.round(hp / 1000)}K HP)`);
+                    // 1a) v4.0.11: a likely kill now (with crit) beats a 'sure' kill 2-3 turns later - you may not live that long
+                    const kn = killNowChance(kctx, hp);
+                    // next turn is a full bar (and this isn't one): only gamble now if the kill is very likely (80%)
+                    const fullNext = !ctx.base && ctx.f0 < 100 && nextBar(ctx.f0) >= 100;
+                    if (kn && kn.pk >= (fullNext ? 0.8 : 0.5)) return go(kn.o, `Likely kill now (${Math.round(kn.pk * 100)}%) · ${kn.o.s.name} (enemy ${Math.round(hp / 1000)}K HP)`);
+                }
+                // 1b) Archer, full bar + 15 tokens: one enemy left -> Piercing Starshot; several (Party) -> Black Sky Volley (rain hits them all)
+                if (ctx.k === 'archer' && ctx.f0 >= 100) {
+                    const many = (ctx.N || 1) > 1, nm = many ? 'black sky volley' : 'piercing starshot';
+                    const big = ctx.opt.find(o => norm(o.s.name) === nm && canAfford(o.s));
+                    if (big) return go(big, many ? `Full bar · Black Sky Volley · ${ctx.N} enemies` : 'Full bar · Piercing Starshot');
+                }
+                // 1c) sure kill within 2-3 turns
+                if (gt > 0 && byIdx(fl[gt].first)) return go(byIdx(fl[gt].first), `Guaranteed kill in ${gt + 1} turns · ${byIdx(fl[gt].first).s.name} (enemy ${Math.round(hp / 1000)}K HP)`);
+                // 2) Archer vs Cleric: Starshot on every full bar, Slash otherwise
+                let vsCleric = false; try { vsCleric = !party && ctx.k === 'archer' && opponentBase() === 'cleric'; } catch {}
+                if (vsCleric) {
+                    const star = ctx.opt.find(o => norm(o.s.name) === 'piercing starshot' && canAfford(o.s)), slash = ctx.opt.find(o => norm(o.s.name) === 'slash');
+                    const ch = ctx.f0 >= 100 && star ? star : slash;
+                    if (ch) return go(ch, 'vs Cleric · ' + ch.s.name);
+                }
+                // 3) Solo: fewest turns to kill the enemy's real HP - but never longer than you'll survive
+                if (!party && unit > 0 && hp > 0) {
+                    const ex = plan(ctx, 40, false), need = hp / unit;   // v4.0.6: no spare - re-planning every turn absorbs bad luck
+                    const t = ex.findIndex(x => x.best >= need);
+                    let pickT = t >= 0 ? t : Math.min(23, ex.length - 1), mode = t >= 0 ? 'kill in ~' + (t + 1) + ' turns' : 'max damage';
+                    // v4.0.12: if you won't live to finish him, don't die on unspent tokens - most damage over the turns you
+                    // have left (at least 2, so 'Slash now, full-bar hit next' still counts; no cheap fillers - see LEAN).
+                    const S = survivalTurns(false);
+                    if (S > 0 && (t < 0 || t + 1 > S + 1)) {
+                        const H = Math.max(2, Math.min(12, S)), sx = plan(ctx, H, false);
+                        const so = byIdx(sx[H - 1].first);
+                        if (so) return go(so, `Auto · ${so.s.name} · enemy ${(hp / 1e6).toFixed(2)}M HP, you last ~${S} turn${S > 1 ? 's' : ''} → most damage in ${H}`);
+                    }
+                    const o = byIdx(ex[pickT].first);
+                    if (o) return go(o, `Auto · ${o.s.name} · enemy ${(hp / 1e6).toFixed(2)}M HP → ${mode}`);
+                }
+                // 4) most expected damage over the next 12 turns (Party, or before your 1x is known)
+                const ex = plan(ctx, 12, false), o = byIdx(ex[ex.length - 1].first);
+                if (o) return go(o, `Best damage · ${o.s.name}${ctx.N > 1 ? ' · ' + ctx.N + ' enemies' : ''}`);
+                return lean(original);
+            } catch (e) { console.debug('[SkillPlayer] auto planner', e); return lean(original); }
+        }
+        // v4.1.3: the box shows the move just played (and why) + 'Next:' the move planned for your next turn
+        let nextWhy = '', previewAt = 0, previewing = false;
+        function draw() {
+            const el = document.getElementById(UI + 'ArcherWhy'); if (!el) return;
+            const txt = (why ? why : '') + (nextWhy ? (why ? '\n' : '') + '➡️ Next: ' + nextWhy : '');
+            el.style.whiteSpace = 'pre-line';
+            if (txt && el.textContent !== txt) el.textContent = txt;
+        }
+        function preview() {
+            try {
+                if (!active() || Date.now() - previewAt < 1500) return;
+                previewAt = Date.now();
+                const sl = usableSkills(liveSkills()).find(s => norm(s.name) === 'slash');
+                if (!sl) return;
+                const keepWhy = why, keepPick = lastPick;
+                previewing = true;
+                let r; try { r = pick({ skill: sl }, false); } finally { previewing = false; }
+                const reason = why; why = keepWhy; lastPick = keepPick;
+                if (!r || !r.skill) return;
+                const nm = (focusNow() >= 100 && Number(r.skill.requires_full_resource || 0) ? '⚡' : '') + r.skill.name;
+                const rs = String(reason || '').replace(/^Auto · /, '').split(' · ').map(x => x.startsWith(r.skill.name) ? x.slice(r.skill.name.length).trim() : x).filter(x => x.trim()).join(' · ').replace(' · ' + r.skill.name + ' (', ' (');
+                nextWhy = nm + (rs ? ' — ' + rs : '');
+                draw();
+            } catch {}
+        }
+        function statsCard() {
+            const box = document.createElement('div');
+            box.className = 'sp-card';
+            const h = document.createElement('div'); h.className = 'sp-h'; h.innerHTML = '<b>1</b>Your stats <span class="sp-sub">· every move is planned for you</span>';
+            const g = document.createElement('div'); g.style.cssText = 'display:grid;grid-template-columns:1fr 64px;gap:4px 6px;align-items:center;font-size:11px;';
+            const c = lsGet(ROOT + 'cfg', {}) || {};
+            const fields = [['crit', 'Combined critical chance %', '52.2'], ['mult', 'Critical damage multiplier ×', '2.259']];
+            if (HUNTERS.has(cls())) fields.push(['proc', 'Poison chance per hit %', '10']);
+            fields.forEach(([k, label, ph]) => {
+                const l = document.createElement('span'); l.textContent = label;
+                const i = document.createElement('input'); i.type = 'text'; i.value = c[k] ?? ''; i.placeholder = ph;
+                i.style.cssText = 'width:100%;font-size:11px;padding:3px 5px;';
+                if (c[k] == null && k !== 'proc') i.classList.add('sp-attn');
+                i.onchange = () => {
+                    const all = lsGet(ROOT + 'cfg', {}) || {}; const n = Number(String(i.value).replace(/[%x×\s]/gi, '').replace(',', '.'));
+                    if (Number.isFinite(n) && n > 0) { all[k] = n; lsSet(ROOT + 'cfg', all); i.classList.remove('sp-attn'); i.style.borderColor = ''; }
+                    else i.style.borderColor = '#d9534f';
+                };
+                g.append(l, i);
+            });
+            const where = document.createElement('div'); where.className = 'sp-sub'; where.style.cssText = 'margin-top:5px;font-size:10px;';
+            where.textContent = c.critAuto
+                ? `✅ Read automatically from your Stats page (${new Date(c.critAuto.at).toLocaleString()}). Opening the Stats page updates them; they also refresh from the PvP lobby every 6 h.`
+                : 'Open your Stats page once and these fill in by themselves (or type them from Pet & combat breakdown → PvP Attack Set).';
+            const u = Number(lsGet(ROOT + 'unit', 0));
+            const learned = document.createElement('div'); learned.style.cssText = 'margin-top:5px;font-size:11px;';
+            learned.textContent = u > 0 ? `Your 1× hit: ${fmtDmg(u)} (learned from your battles)` : 'Your 1× hit: learned in your first battle';
+            // v4.0.3: growth of your 1x hit - daily median, compared with 7 and 30 days ago, plus a small chart
+            const growth = document.createElement('div'); growth.style.cssText = 'margin-top:4px;font-size:10px;';
+            try {
+                const hist = Object.values(lsGet(ROOT + 'hist', {}) || {}).filter(h => h && h.u > 0 && h.at > 0);
+                const byDay = new Map();
+                for (const h of hist) { const d = new Date(h.at); const k = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); if (!byDay.has(k)) byDay.set(k, []); byDay.get(k).push(h.u); }
+                const med = (a) => { const b = a.slice().sort((x, y) => x - y); return b[Math.floor((b.length - 1) / 2)]; };
+                const days = [...byDay.keys()].sort().map(k => ({ k, v: med(byDay.get(k)), t: new Date(k + 'T12:00:00').getTime() }));
+                if (days.length) {
+                    const last = days[days.length - 1];
+                    const ago = (n) => { const lim = last.t - n * 86400000; const old = days.filter(d => d.t <= lim); return old.length ? old[old.length - 1] : null; };
+                    const pct = (o) => (o ? ((last.v / o.v - 1) * 100) : null);
+                    const w = pct(ago(7)), m = pct(ago(30));
+                    const fmtp = (x) => (x >= 0 ? '+' : '') + x.toFixed(1) + '%';
+                    const parts = [];
+                    if (w != null) parts.push(`${fmtp(w)} vs 7 days ago`);
+                    if (m != null) parts.push(`${fmtp(m)} vs 30 days ago`);
+                    const txt = document.createElement('div');
+                    txt.className = 'sp-sub';
+                    txt.textContent = parts.length ? '📈 ' + parts.join(' · ') : `📈 Tracking since ${new Date(days[0].t).toLocaleDateString()} (${hist.length} battle${hist.length === 1 ? '' : 's'})`;
+                    growth.appendChild(txt);
+                    const pts = days.slice(-60);
+                    if (pts.length >= 2) {
+                        const W = 230, H = 34, lo = Math.min(...pts.map(p => p.v)), hi = Math.max(...pts.map(p => p.v)), span = Math.max(1, hi - lo);
+                        const xy = pts.map((p, i) => [4 + i * (W - 8) / (pts.length - 1), H - 4 - (p.v - lo) / span * (H - 8)]);
+                        const ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg');
+                        svg.setAttribute('viewBox', `0 0 ${W} ${H}`); svg.setAttribute('width', '100%'); svg.style.display = 'block'; svg.style.marginTop = '3px';
+                        const path = document.createElementNS(ns, 'path');
+                        path.setAttribute('d', xy.map((q, i) => (i ? 'L' : 'M') + q[0].toFixed(1) + ',' + q[1].toFixed(1)).join(' '));
+                        path.setAttribute('fill', 'none'); path.setAttribute('stroke', 'var(--accent2)'); path.setAttribute('stroke-width', '1.6');
+                        const dot = document.createElementNS(ns, 'circle'); const e = xy[xy.length - 1];
+                        dot.setAttribute('cx', e[0]); dot.setAttribute('cy', e[1]); dot.setAttribute('r', '2.6'); dot.setAttribute('fill', 'var(--accent)');
+                        const tip = document.createElementNS(ns, 'title'); tip.textContent = `${fmtDmg(pts[0].v)} on ${new Date(pts[0].t).toLocaleDateString()} → ${fmtDmg(last.v)} today`;
+                        svg.append(path, dot, tip); growth.appendChild(svg);
+                    }
+                }
+            } catch {}
+            const now = document.createElement('div'); now.className = 'sp-now'; now.id = UI + 'ArcherWhy';
+            now.textContent = why || (c.crit == null || c.mult == null ? 'Fill in the numbers above' : 'Ready');
+            box.append(h, g, where, learned, growth, now);
+            return box;
+        }
+        // v4.0.5 PARTY TARGETING: taunting enemy (the game forces it) > Clerics (healers: Saint, Inquisitor, Cleric),
+        // lowest HP first > lowest-HP enemy. A target the game refused this turn is skipped.
+        let badTargets = { turn: null, keys: new Set() };
+        function targetRefused(key) {
+            const t = turnNo(); if (badTargets.turn !== t) badTargets = { turn: t, keys: new Set() };
+            if (key) badTargets.keys.add(String(key));
+        }
+        function chooseTarget() {
+            try {
+                if (playSet() !== 'party') return false;
+                const t = turnNo(); if (badTargets.turn !== t) badTargets = { turn: t, keys: new Set() };
+                const all = livingFoes().filter(u => u.key && !badTargets.keys.has(String(u.key)));
+                if (!all.length) return false;
+                const hpv = (u) => { const n = Number(u.hp); return Number.isFinite(n) ? n : Infinity; };
+                const txt = (u) => String(u.effect_badge || '') + ' ' + JSON.stringify(u.effects || '');
+                const healer = (u) => /cleric/i.test(String(u.role || '')) || /^(saint|inquisitor|cleric)$/i.test(String(u.advanced_class_slug || ''));
+                const byHp = (a, b) => hpv(a) - hpv(b);
+                const taunt = all.filter(u => /taunt/i.test(txt(u))).sort(byHp)[0];
+                const heal = all.filter(healer).sort(byHp)[0];
+                const pickU = taunt || heal || all.slice().sort(byHp)[0];
+                if (typeof selectedTargetKey !== 'undefined' && String(selectedTargetKey) === String(pickU.key)) return true;
+                selectedTargetKey = String(pickU.key);
+                if (typeof selectedTargetName !== 'undefined') selectedTargetName = pickU.username || pickU.name || 'Enemy';
+                if (typeof renderFormations === 'function') renderFormations();
+                if (typeof renderStatus === 'function') renderStatus();
+                return true;
+            } catch { return false; }
+        }
+        return { visible, active, pick, preview, played, draw, statsCard, handlesClass, supported, ownMode, chooseTarget, targetRefused };
+    })();
+
     let acting = false;
+    let targetRetried = false;   // v4.0.13
+    let slashHoldUntil = 0;      // v4.1.7
+    const moveNo = { match: null, n: 0 };   // v4.1.2
     let waitTurnEnd = false;     // we already moved this turn: wait until the turn changes
     let lastActionAt = 0;
     let sawTurnEnd = false;
@@ -1064,18 +2641,17 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         if (!isPvpPage()) return;     // never play or count turns outside PvP
         silenceOldSkillPlayers();
         rememberSkills();
+        smart.observe();
         updateTurnCounter();          // counts your turns even while Auto-play is off
         updateStatus();
         if (!isEnabled() || !pageReady()) return;
         if (stateData.match && stateData.match.ended) return;
-        if (!myTurnNow()) { waitTurnEnd = false; sawTurnEnd = true; refusedThisTurn.clear(); openingRetries = 0; myTurnSeenAt = 0; }
+        if (!myTurnNow()) { waitTurnEnd = false; sawTurnEnd = true; refusedThisTurn.clear(); openingRetries = 0; myTurnSeenAt = 0; if (isEnabled()) archer.preview(); }   // v4.1.3: show the next move in advance
         // tokens/bar changed without us (e.g. the game's turn timer played): it's a new turn
         const sig = tokensNow() + '/' + focusNow();
         if (!acting && sig !== lastStateSig) { refusedThisTurn.clear(); openingRetries = 0; }
         lastStateSig = sig;
         if (waitTurnEnd && logCount() > logCountAtMove + 1) waitTurnEnd = false;   // enemy acted since our move
-        if (acting) return;
-
         if (acting) return;
         acting = true; actingSince = Date.now();
         let autoOnNow = false;
@@ -1088,12 +2664,12 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
             }
         }
         finally { acting = false; }
-        if (autoOnNow) return;                 // the game is playing this turn: never add a second move
+        if (!isEnabled() || !pageReady() || stateData.match?.ended || autoOnNow) return;                 // the game is playing this turn: never add a second move
 
         const alive = typeof myAlive === 'undefined' || myAlive;
         if (!myTurnNow() || !alive) return;
         if (waitTurnEnd && Date.now() - lastActionAt < NEXT_TURN_TIMEOUT_MS) return;
-        // A short moment at the start of your turn, so you can still tick / untick skills before it acts.
+        // When the turn is ready, use the configured reaction delay.
         if (!myTurnSeenAt) myTurnSeenAt = Date.now();
         if (Date.now() - myTurnSeenAt < (party && partyAutoHelp() ? 0 : REACT_MS)) return;   // hybrid: act at once, before AUTO PLAY's 1s timer
 
@@ -1108,36 +2684,57 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
                 if (!tc || !tc.exact) resyncOpening(set);   // no exact count: line up with the bar instead
                 if ((getProgress().run || 1) === 1) checkAgainstPlan(set);
             }
+            if (set === 'party' && archer.active()) archer.chooseTarget();   // v4.0.5: healers first, then the lowest HP
             const inOpening = openingActive(set);
-            const pick = inOpening ? pickOpeningSkill(set) : pickListSkill(set);
+            const cursorBefore = sequenceIndex;
+            const classicPick = inOpening ? pickOpeningSkill(set) : pickListSkill(set);
+            // v4.1.4: in Adapted autoplay never fall back to the old build/ticked list (it played a Back Stab when the
+            // planner was briefly not ready, e.g. while the skill list reloaded) - wait for the next check instead
+            if (!archer.ownMode() && archer.supported() && !archer.active()) return;
+            if (Date.now() < slashHoldUntil) return;   // v4.1.7: short pause after a refused Slash
+            const pick = archer.active() ? archer.pick(classicPick, inOpening) : set === 'solo' ? smart.pick(classicPick) : classicPick;
+            if (!inOpening && pick !== classicPick) sequenceIndex = cursorBefore;
             if (!pick) return; // nothing affordable this turn, wait for next
             const skill = pick.skill;
             const target = String(skill.target || 'enemy');
             if (target === 'enemy' && !pickEnemyTarget()) return;
 
-            const before = { tokens: tokensNow(), focus: focusNow() };
+            const before = { tokens: tokensNow(), focus: focusNow(), baseMode: usesBaseTurns(),
+                turn: serverTurn(), match: matchKey(), free: Number(skill.cost || 0) === 0 };
             sawTurnEnd = false;
+            const smartBefore = smart.beforeCast();
             const res = await withTimeout(useSkill(String(skill.id), target), 6000);
             if (res === '__timeout__') logAction(`${skill.name}: the game took too long to answer`);
             const ok = await confirmTurnPassed(before);
+            if (before.baseMode && before.match !== matchKey()) return;
             const after = `🪙${before.tokens}→${tokensNow()}`;
             // Was that change really OUR move? (a paid skill lowers tokens, a free one never does)
             const delta = tokensNow() - before.tokens, paid = Number(skill.cost || 0) > 0;
             // v2.6.1: a paid skill must cost EXACTLY its price. If tokens moved by another amount, the game's
             // AUTO PLAY played a different skill that turn (e.g. Black Sky Volley 15 instead of Deadeye 8).
-            const notOurs = ok && ((paid && delta !== -Number(skill.cost || 0)) || (!paid && delta < 0));
-            const gameSkill = notOurs && delta < 0 ? usableSkills(getSkills()).find(x => Number(x.cost || 0) === -delta) : null;
+            const observedOther = ok && smart.mismatch(smartBefore);
+            const notOurs = ok && (observedOther || (paid && delta !== -Number(skill.cost || 0)) || (!paid && delta < 0));
+            const gameSkill = observedOther ? {name: smartBefore.choice.actual} : notOurs && delta < 0 ? usableSkills(getSkills()).find(x => Number(x.cost || 0) === -delta) : null;
             if (res === '__timeout__' || notOurs) {
                 // The game didn't answer in time or played the turn itself (turn timer): wait for the next turn.
                 waitTurnEnd = true; lastActionAt = Date.now(); logCountAtMove = logCount();
                 refusedThisTurn.clear(); openingRetries = 0;
                 logAction(notOurs ? `The game played that turn itself (${after}) - continuing next turn` : 'No answer from the game - continuing next turn');
                 if (notOurs && playSet() === 'party') { HYB_LEAD_MS = Math.max(200, HYB_LEAD_MS - 200); if (partyAutoHelp()) hybStolen(); }
-                if (notOurs) logMove(`  ⏱️ ${thisTurn ? 'turn ' + thisTurn : 'a turn'}: the game played it itself${gameSkill ? ' (' + gameSkill.name + ')' : ''} (${after}) - ${skill.name} not played`);
+                if (notOurs && plannerOn()) { if (moveNo.match !== matchKey()) Object.assign(moveNo, { match: matchKey(), n: 0 }); moveNo.n++; }
+                if (notOurs) logMove(`  ⏱️ ${plannerOn() ? 'turn ' + moveNo.n : thisTurn ? 'turn ' + thisTurn : 'a turn'}: the game played it itself${gameSkill ? ' (' + gameSkill.name + ')' : ''} (${after}) - ${skill.name} not played`);
                 return;
             }
-            if (ok) { waitTurnEnd = true; lastActionAt = Date.now(); logCountAtMove = logCount(); refusedThisTurn.clear(); }
-            else refusedThisTurn.add(String(skill.id));
+            if (ok) { archer.played(skill.name, thisTurn); waitTurnEnd = true; lastActionAt = Date.now(); logCountAtMove = logCount(); refusedThisTurn.clear(); targetRetried = false; }
+            else {
+                // v4.0.13 Party: a refusal usually means the target just died - switch target first and keep the skill;
+                // only if the new target refuses it too is the skill left out for this turn
+                if (set === 'party' && archer.active() && myTurnNow() && !targetRetried) { targetRetried = true; try { archer.targetRefused(selectedTargetKey); selectedTargetKey = null; } catch {} }
+                // v4.1.7: Slash is never left out in Adapted autoplay (that's what left only Back Stab after a kill) -
+                // new target, short pause, try again
+                else if (plannerOn() && String(skill.name).trim().toLowerCase() === 'slash') { selectedTargetKey = null; targetRetried = false; slashHoldUntil = Date.now() + 1000; }
+                else { refusedThisTurn.add(String(skill.id)); targetRetried = false; }
+            }
 
             if (inOpening) {
                 const p = getProgress();
@@ -1164,7 +2761,11 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
                 saveProgress(p);
             } else if (ok) {
                 setLast(skill.name);
-                logMove(`${thisTurn ? 'Turn ' + thisTurn + ' · ' : ''}${skill.name} · ${after}`);
+                if (plannerOn()) {   // v4.1.2: your own move count + the planner's reason
+                    if (moveNo.match !== matchKey()) Object.assign(moveNo, { match: matchKey(), n: 0 });
+                    moveNo.n++;
+                    logMove(`Turn ${moveNo.n} · ${skill.name} · ${after}${pick.note ? ' · ' + pick.note : ''}`);
+                } else logMove(`${thisTurn ? 'Turn ' + thisTurn + ' · ' : ''}${skill.name} · ${after}`);
             }
         } catch (e) {
             console.warn('[SkillPlayer] action failed:', e);
@@ -1350,14 +2951,20 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
     // script reacted too late and the game played your turn. A Worker clock keeps ticking on time.
     try {
         const src = 'setInterval(function(){postMessage(0)},200);';
-        const wk = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+        const workerUrl = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+        let wk;
+        try { wk = new Worker(workerUrl); } finally { URL.revokeObjectURL(workerUrl); }
         let first = true;
         wk.onmessage = () => {
             if (first) { first = false; clearInterval(tickTimer); tickTimer = null; }
             try { if (pageReady()) hybTimes(); } catch {}
             clock();
         };
-        wk.onerror = () => { if (!tickTimer) tickTimer = setInterval(clock, 300); };
+        wk.onerror = () => {
+            wk.onmessage = null;
+            wk.terminate();
+            if (!tickTimer) tickTimer = setInterval(clock, 300);
+        };
     } catch (e) { console.debug('[SkillPlayer] worker clock unavailable, using normal timers', e); }
 
     // Two battle tabs at once share the same saved turn count and can confuse each other.
@@ -1377,6 +2984,381 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
     }
     setInterval(checkOtherTabs, 2000);
     window.addEventListener('beforeunload', () => { try { const all = lsGet(TABS_KEY, {}) || {}; delete all[TAB_ID]; lsSet(TABS_KEY, all); } catch {} });
+
+    // =====================================================================
+    // AUTO SOLO MATCHMAKING -- sourced from the previous PvP Solo AutoFarm.
+    // The original Skill Player continues to own ALL PvP skill choices,
+    // openings, priority and Party actions. This module ONLY enters Solo
+    // matches and returns to the lobby when a Solo result is confirmed.
+    // =====================================================================
+    const PRIORITY_SHADOW_KEY = 'dagorath_priority_shadow_collect_v1';
+    const PRIORITY_WAVE_KEY = 'dagorath_priority_wave_due_v1';
+    const PRIORITY_PVP_KEY = 'dagorath_priority_pvp_ready_v1';
+    const WAVE_AUTO_KEY = 'dag_wave3_miniboss5b_auto_v110';
+    const WAVE_NEXT_KEY = 'dag_wave3_miniboss5b_next_check_v152';
+    const WAVE_PENDING_KEY = 'dag_wave3_miniboss5b_pending_scan_v152';
+    const WAVE_HANDOFF_START_KEY = NS + ':v2:waveHandoffStartedAt';
+    const SOLO_NEXT_QUEUE_AT_KEY = NS + ':v2:nextQueueNotBefore';
+    const WAVE_HANDOFF_MAX_MS = 90_000; // never let a dead watcher freeze PvP indefinitely
+    const PVP_POST_MATCH_GAP_MS = 12_000; // time for Wave's 10s watcher to claim its turn
+    function waveAutoArmed(){
+        try{return JSON.parse(localStorage.getItem(WAVE_AUTO_KEY)||'null')?.enabled===true;}
+        catch{return false;}
+    }
+    function waveScanOutstanding(){
+        if(!waveAutoArmed())return false;
+        try{
+            const pending=JSON.parse(localStorage.getItem(WAVE_PENDING_KEY)||'null');
+            if(pending?.ready===true)return true;
+            const next=Number(localStorage.getItem(WAVE_NEXT_KEY));
+            return Number.isFinite(next)&&next>0&&next<=Date.now();
+        }catch{return false;}
+    }
+    function timeboxedWaveHandoff(){
+        if(!waveScanOutstanding()){
+            try{localStorage.removeItem(WAVE_HANDOFF_START_KEY);}catch{}
+            return false;
+        }
+        const now=Date.now();
+        let started=Number(localStorage.getItem(WAVE_HANDOFF_START_KEY)||0);
+        if(!started||started>now){started=now;localStorage.setItem(WAVE_HANDOFF_START_KEY,String(started));}
+        // The Wave watcher might have been suspended by the browser. A stale
+        // signal is not a reason to prevent all PvP for the rest of the night.
+        if(now-started>WAVE_HANDOFF_MAX_MS)return false;
+        return true;
+    }
+    function higherPrioritySoloPending() {
+        try {
+            const ready = (k) => {const r=JSON.parse(localStorage.getItem(k)||'null');return r?.ready===true && Number(r.until)>Date.now();};
+            if(ready(PRIORITY_SHADOW_KEY))return 'Shadowbridge collection';
+            if(ready(PRIORITY_WAVE_KEY) && waveAutoArmed()){
+                if(timeboxedWaveHandoff())return 'Wave mini-bosses';
+            }else if(timeboxedWaveHandoff())return 'Wave mini-bosses (overdue scan)';
+        }catch{}
+        return null;
+    }
+    function publishSoloReady(ready) {
+        try {
+            if(ready)localStorage.setItem(PRIORITY_PVP_KEY,JSON.stringify({ready:true,until:Date.now()+12000,reason:'Solo queue has tokens/button'}));
+            else localStorage.removeItem(PRIORITY_PVP_KEY);
+        }catch{}
+    }
+    const AUTO_SOLO_KEY = NS + ':v2:autoSoloQueue';
+    const SOLO_COOLDOWN_KEY = 'dagPvpSoloAutoFarm:tokensCooldownUntil';
+    const QUEUE_RETRY_MS = 8000;
+    const SOLO_TOKEN_BACKOFF_MS = 3 * 60 * 60 * 1000;
+    const SOLO_DUNGEON_LEASE = 'dagorath_dungeon_mutation_owner_v422';
+    const SOLO_COMBAT_OWNER = 'dagorath_global_attack_owner';
+    const SOLO_COMBAT_HEARTBEAT = 'dagorath_global_attack_heartbeat';
+    const SOLO_TAB_ID_KEY = NS + ':v2:autoSoloTabId';
+    const AUTO_FARM_STATUS_URL = '/auto_farm_status.php';
+    const LEASE_MS = 60000;
+    const LEASE_STALE_MS = 30000;
+    const soloTabId = (() => {
+        try {
+            let id = sessionStorage.getItem(SOLO_TAB_ID_KEY);
+            if (!id) {
+                id = 'pvp-sp-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+                sessionStorage.setItem(SOLO_TAB_ID_KEY, id);
+            }
+            return id;
+        } catch { return 'pvp-sp-' + Date.now() + '-' + Math.random().toString(36).slice(2); }
+    })();
+    const SOLO_OWNER = 'pvp-skillplayer:' + soloTabId;
+    let soloQueueBusy = false, soloQueueAttemptAt = 0, soloResultBusy = false;
+    function afterMatchHandoff(){
+        const grace=waveAutoArmed()?PVP_POST_MATCH_GAP_MS:1500;
+        localStorage.setItem(SOLO_NEXT_QUEUE_AT_KEY,String(Date.now()+grace));
+        publishSoloReady(false);
+        releaseAutoSoloLease();
+        setSoloStatus('Match complete; combat lock released for higher priorities');
+    }
+    let soloStatus = 'Waiting for the PvP lobby';
+    let soloStatusAt = 0;
+    const autoSoloEnabled = () => false;   // v4.1.5: Auto Solo removed - the guild's other script queues Solo matches
+
+    function setSoloStatus(s) {
+        if (s !== soloStatus || Date.now() - soloStatusAt > 30000) {
+            soloStatus = s;
+            soloStatusAt = Date.now();
+            console.log('[SkillPlayer Auto Solo]', s);
+        }
+        updateAutoSoloPanel();
+    }
+    function updateAutoSoloPanel() {
+        const el = document.getElementById(UI + 'AutoSoloStatus');
+        if (el) el.textContent = isEnabled() && autoSoloEnabled() ? soloStatus : 'Auto Solo matchmaking OFF';
+        const cb = document.getElementById(UI + 'AutoSoloToggle');
+        if (cb) cb.checked = autoSoloEnabled();
+    }
+    function soloLeaseRead() {
+        try { return JSON.parse(localStorage.getItem(SOLO_DUNGEON_LEASE) || 'null'); }
+        catch { return null; }
+    }
+    function soloForeignLeaseActive(row) {
+        if (!row || typeof row !== 'object' || row.owner === SOLO_OWNER) return false;
+        const now = Date.now();
+        const until = Number(row.until || 0);
+        const beat = Number(row.heartbeat || row.updated || 0);
+        return until > now && beat > 0 && now - beat <= LEASE_STALE_MS;
+    }
+    function soloCombatLock() {
+        const owner = String(localStorage.getItem(SOLO_COMBAT_OWNER) || '');
+        const beat = Number(localStorage.getItem(SOLO_COMBAT_HEARTBEAT) || 0);
+        return { owner, active: !!owner && beat > 0 && Date.now() - beat <= 60000 };
+    }
+    function refreshAutoSoloLease() {
+        if(onSoloBattle() && pageReady() && soloMatchFinished()){
+            // No combat remains to protect after the server confirms the result.
+            releaseAutoSoloLease();return;
+        }
+        if ((!onSoloLobby() && !onSoloBattle()) || !autoSoloEnabled() || !isEnabled()) { releaseAutoSoloLease(); return; }
+        const now = Date.now();
+        const row = soloLeaseRead();
+        if (row && row.owner === SOLO_OWNER) {
+            try {
+                localStorage.setItem(SOLO_DUNGEON_LEASE, JSON.stringify({
+                    ...row, heartbeat: now, until: now + LEASE_MS,
+                    label: 'PvP Skill Player Solo match', path: location.pathname + location.search
+                }));
+            } catch {}
+        }
+        if (localStorage.getItem(SOLO_COMBAT_OWNER) === SOLO_OWNER)
+            localStorage.setItem(SOLO_COMBAT_HEARTBEAT, String(now));
+    }
+    function releaseAutoSoloLease() {
+        try {
+            if (soloLeaseRead()?.owner === SOLO_OWNER) localStorage.removeItem(SOLO_DUNGEON_LEASE);
+            if (localStorage.getItem(SOLO_COMBAT_OWNER) === SOLO_OWNER) {
+                localStorage.removeItem(SOLO_COMBAT_OWNER);
+                localStorage.removeItem(SOLO_COMBAT_HEARTBEAT);
+            }
+        } catch {}
+    }
+    function acquireAutoSoloLease() {
+        const now = Date.now();
+        const row = soloLeaseRead();
+        if (soloForeignLeaseActive(row)) return { ok: false, reason: 'Dungeon busy: ' + (row.label || 'another automation') };
+        const global = soloCombatLock();
+        if (global.active && global.owner !== SOLO_OWNER)
+            return { ok: false, reason: 'Another combat automation is running: ' + global.owner };
+        try {
+            localStorage.setItem(SOLO_DUNGEON_LEASE, JSON.stringify({
+                owner: SOLO_OWNER, heartbeat: now, until: now + LEASE_MS,
+                startedAt: row?.owner === SOLO_OWNER ? Number(row.startedAt || now) : now,
+                label: 'PvP Skill Player Solo match', path: location.pathname + location.search
+            }));
+            localStorage.setItem(SOLO_COMBAT_OWNER, SOLO_OWNER);
+            localStorage.setItem(SOLO_COMBAT_HEARTBEAT, String(now));
+            const check = soloCombatLock();
+            if (soloLeaseRead()?.owner !== SOLO_OWNER || check.owner !== SOLO_OWNER || !check.active) {
+                releaseAutoSoloLease();
+                return { ok: false, reason: 'Could not secure exclusive combat access' };
+            }
+            return { ok: true };
+        } catch (err) {
+            releaseAutoSoloLease();
+            return { ok: false, reason: 'Local storage unavailable: ' + (err?.message || err) };
+        }
+    }
+    async function gameAutoFarmRunning() {
+        try {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 6000);
+            try {
+                const res = await fetch(AUTO_FARM_STATUS_URL + '?_=' + Date.now(), {
+                    credentials: 'same-origin', cache: 'no-store', signal: controller.signal, redirect: 'error'
+                });
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                const data = await res.json();
+                if (data?.success === false || data?.ok === false || data?.status === 'error') throw Error('Status unavailable');
+                const value = data?.settings?.IS_ENABLED;
+                if ([1,'1',true,'true'].includes(value)) return {ok:true,active:true};
+                if ([0,'0',false,'false'].includes(value)) return {ok:true,active:false};
+                throw Error('Unknown Auto Farm status');
+            } finally { clearTimeout(timer); }
+        } catch (e) { return { ok: false, error: String(e?.message || e) }; }
+    }
+    async function mayStartSoloMatch() {
+        const af = await gameAutoFarmRunning();
+        if (!af.ok || af.active) {
+            releaseAutoSoloLease();
+            return { ok: false, reason: af.active ? 'Game Auto Farm is running' : 'Could not verify Auto Farm status' };
+        }
+        const lock = acquireAutoSoloLease();
+        if (!lock.ok) return lock;
+        const recheck = await gameAutoFarmRunning();
+        if (!recheck.ok || recheck.active) {
+            releaseAutoSoloLease();
+            return { ok: false, reason: recheck.active ? 'Game Auto Farm started' : 'Auto Farm verification failed' };
+        }
+        return { ok: true };
+    }
+    const soloNorm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+    const soloButtons = () => [...document.querySelectorAll('button,a,input[type="button"],input[type="submit"]')]
+        .filter(b => !b.closest('#' + UI + 'Panel'));
+    const soloButtonText = (b) => soloNorm(b?.textContent || b?.value || '');
+    const soloButtonDisabled = (b) => !b || !!b.disabled || b.getAttribute('aria-disabled') === 'true' || /\bdisabled\b/.test(soloNorm(b.className));
+    const findSoloMatchButton = () => soloButtons().find(b => ['find solo match', 'find solo', 'solo match'].includes(soloButtonText(b))) || null;
+    const findSoloContinueButton = () => soloButtons().find(b => ['continue', 'close', 'back'].includes(soloButtonText(b))) || null;
+
+    function soloTokensInText(value) {
+        const s = String(value || '').replace(/\s+/g, ' ');
+        const index = s.search(/\bsolo\s+ladder\b/i);
+        if (index < 0) return null;
+        let segment = s.slice(index + 'solo ladder'.length, index + 1800);
+        const end = segment.search(/\b(?:party\s+ladder|season\s+shop|lifetime\s+pvp\s+achievements)\b/i);
+        if (end >= 0) segment = segment.slice(0, end);
+        const m = segment.match(/\b(?:solo\s+)?tokens?\s*:?\s*(\d{1,6})(?![\d,.])/i);
+        return m ? Number(m[1]) : null;
+    }
+    function soloTokensVisible() {
+        const headings = [...document.querySelectorAll('h1,h2,h3,h4,h5,h6,strong,b,span,div')]
+            .filter(el => soloNorm(el.textContent) === 'solo ladder');
+        for (const h of headings) {
+            let el = h;
+            for (let d = 0; el && d < 6; d++, el = el.parentElement) {
+                const t = String(el.innerText || el.textContent || '');
+                if (t.length > 2600) break;
+                const n = soloTokensInText(t);
+                if (n !== null) return n;
+            }
+        }
+        return soloTokensInText(document.body?.innerText || '');
+    }
+    function hasSoloTokenExhaustionAlert() {
+        const arr = [...document.querySelectorAll('[role="alert"],.alert,.toast,.notification,.error,.flash-message,[aria-live="assertive"]')];
+        return arr.some(el => {
+            if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+            if (typeof el.getClientRects === 'function' && !el.getClientRects().length) return false;
+            const txt = soloNorm(el.innerText || el.textContent);
+            if (txt.length > 450) return false;
+            return /\b(?:not enough|insufficient|no|out of)\s+(?:solo\s+)?tokens?\b/.test(txt)
+                || /\b(?:solo\s+)?tokens?\s*:\s*0\b/.test(txt);
+        });
+    }
+    function soloTokenCooldownRemaining() {
+        const until = Number(localStorage.getItem(SOLO_COOLDOWN_KEY) || 0);
+        return Number.isFinite(until) ? Math.max(0, until - Date.now()) : 0;
+    }
+    function formatSoloTime(ms) {
+        const s = Math.ceil(Math.max(0, ms) / 1000);
+        const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+        return h ? h + 'h ' + m + 'm' : m ? m + 'm' : s + 's';
+    }
+    function checkSoloTokens() {
+        const tokens = soloTokensVisible();
+        if (tokens !== null && tokens > 0 && soloTokenCooldownRemaining() > 0)
+            localStorage.removeItem(SOLO_COOLDOWN_KEY);
+        return tokens;
+    }
+    function pauseSoloForTokens() {
+        if (!soloTokenCooldownRemaining())
+            localStorage.setItem(SOLO_COOLDOWN_KEY, String(Date.now() + SOLO_TOKEN_BACKOFF_MS));
+        releaseAutoSoloLease();
+        setSoloStatus('No Solo Tokens. Rechecking for replenishment (up to 3h backoff).');
+    }
+    function onSoloLobby() { return location.pathname.toLowerCase() === '/pvp.php'; }
+    function onSoloBattle() { return location.pathname.toLowerCase() === '/pvp_battle.php'; }
+
+    const soloSleep = (ms) => new Promise((res) => {   // v4.1.1: not slowed down in a background tab
+        try {
+            const url = URL.createObjectURL(new Blob(['setTimeout(function(){postMessage(0)},' + Math.max(0, ms | 0) + ');'], { type: 'text/javascript' }));
+            let w; try { w = new Worker(url); } finally { URL.revokeObjectURL(url); }
+            w.onmessage = () => { w.terminate(); res(); }; w.onerror = () => { w.terminate(); setTimeout(res, ms); };
+        } catch { setTimeout(res, ms); }
+    });
+    async function autoSoloLobbyTick() {
+        if (!onSoloLobby() || soloQueueBusy) return;
+        if (!autoSoloEnabled() || !isEnabled()) { publishSoloReady(false); releaseAutoSoloLease(); return; }
+        soloQueueBusy = true;
+        try {
+            const cooldown=Math.max(0,Number(localStorage.getItem(SOLO_NEXT_QUEUE_AT_KEY)||0)-Date.now());
+            if(cooldown>0){
+                publishSoloReady(false);releaseAutoSoloLease();
+                setSoloStatus('Yielding between matches ('+Math.ceil(cooldown/1000)+'s)');
+                return;
+            }
+            const tokens = checkSoloTokens();
+            if (tokens === 0 || (tokens === null && hasSoloTokenExhaustionAlert())) { publishSoloReady(false); pauseSoloForTokens(); return; }
+            const rest = soloTokenCooldownRemaining();
+            if (rest && (tokens === null || tokens === 0)) {
+                publishSoloReady(false);releaseAutoSoloLease();
+                setSoloStatus('Solo Tokens cooldown: ' + formatSoloTime(rest));
+                return;
+            }
+            const btn = findSoloMatchButton();
+            if (!btn) {publishSoloReady(false);releaseAutoSoloLease();setSoloStatus('Waiting for Find Solo Match');return;}
+            if (soloButtonDisabled(btn)) {publishSoloReady(false);releaseAutoSoloLease();setSoloStatus('Find Solo Match unavailable');return;}
+            publishSoloReady(true);
+            const higher=higherPrioritySoloPending();
+            if(higher){releaseAutoSoloLease();setSoloStatus('Yielding queue to '+higher);return;}
+            if (Date.now() - soloQueueAttemptAt < QUEUE_RETRY_MS) return;
+            const safety = await mayStartSoloMatch();
+            if (!safety.ok) {
+                if(/auto farm|could not verify/i.test(safety.reason||''))publishSoloReady(false);
+                setSoloStatus('Paused: ' + safety.reason); return;
+            }
+            if (!onSoloLobby() || !isEnabled() || !autoSoloEnabled()) { publishSoloReady(false);releaseAutoSoloLease(); return; }
+            const newlyReady=higherPrioritySoloPending();
+            if(newlyReady){releaseAutoSoloLease();setSoloStatus('Yielding queue to '+newlyReady);return;}
+            // Another tab can take ownership while the second status read is in flight.
+            const lock = soloCombatLock(), lease = soloLeaseRead();
+            if (!lock.active || lock.owner !== SOLO_OWNER || lease?.owner !== SOLO_OWNER || !(lease.until > Date.now())) {
+                publishSoloReady(false); releaseAutoSoloLease(); setSoloStatus('Waiting for combat access'); return;
+            }
+            const fresh = checkSoloTokens();
+            if (fresh === 0 || (fresh === null && hasSoloTokenExhaustionAlert())) { publishSoloReady(false);pauseSoloForTokens(); return; }
+            const button = findSoloMatchButton();
+            if (!button || soloButtonDisabled(button)) {publishSoloReady(false);releaseAutoSoloLease();setSoloStatus('Solo button changed; retrying');return;}
+            soloQueueAttemptAt = Date.now();
+            setSoloStatus('Finding Solo match' + (fresh !== null ? ' · ' + fresh + ' Solo Tokens' : '') + '…');
+            button.click();
+            await soloSleep(1800);
+            if (onSoloLobby()) {
+                const after = checkSoloTokens();
+                if (after === 0 || (after === null && hasSoloTokenExhaustionAlert())) pauseSoloForTokens();
+                else setSoloStatus('Match requested · waiting for matchmaking');
+            }
+        } catch (err) {
+            releaseAutoSoloLease();
+            setSoloStatus('Queue error; retrying: ' + (err?.message || err));
+        } finally { soloQueueBusy = false; }
+    }
+    function soloMatchFinished() {
+        try {
+            if (typeof stateData !== 'undefined' && stateData?.match) {
+                const m = stateData.match;
+                if (m.ended === true || /^(?:ended|finished|complete|completed|victory|defeat)$/i.test(String(m.status || ''))) return true;
+            }
+        } catch {}
+        const text = soloNorm(document.body?.innerText || '');
+        return text.includes('victory rewards') || text.includes('defeat rewards')
+            || text.includes('you won this solo season battle') || text.includes('you lost this solo season battle');
+    }
+    async function autoSoloResultTick() {
+        if (!onSoloBattle() || soloResultBusy || !autoSoloEnabled() || !isEnabled() || !pageReady()) return;
+        if (autoBattleType() !== 'solo' || playSet() !== 'solo' || !soloMatchFinished()) return;
+        soloResultBusy = true;
+        try {
+            afterMatchHandoff(); smart.observe(true); smart.save(); // release BEFORE returning, not after the next match starts
+            setSoloStatus('Solo match finished · higher-priority handoff before queue');
+            await soloSleep(1800);
+            if (!autoSoloEnabled() || !isEnabled() || !soloMatchFinished()) return;
+            const btn = findSoloContinueButton();
+            if (btn && !soloButtonDisabled(btn)) {
+                btn.click();
+                await soloSleep(2500);
+            }
+            if (onSoloBattle() && autoSoloEnabled() && isEnabled()) location.assign('/pvp.php');
+        } catch (e) {
+            setSoloStatus('Match exit error: ' + (e?.message || e));
+            if (onSoloBattle() && autoSoloEnabled() && isEnabled()) location.assign('/pvp.php');
+        } finally {
+            // Do not repeatedly click while waiting for navigation.
+            setTimeout(() => { soloResultBusy = false; }, 5000);
+        }
+    }
 
     // ---- floating picker UI ----
     let lastSkillSignature = '';
@@ -1399,6 +3381,13 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         actionLog.unshift(text);
         if (actionLog.length > 30) actionLog.pop();
         lsSet(NS + ':lastBattleMoves', { match: matchKey(), at: Date.now(), moves: actionLog.slice() });
+        try {   // v4.0.8: per-battle move lists (last 10), so a bug report shows THIS battle's moves
+            const all = lsGet(NS + ':movesByMatch', {}) || {};
+            all[matchKey()] = { at: Date.now(), moves: actionLog.slice() };
+            const ks = Object.keys(all).sort((a, b) => all[a].at - all[b].at);
+            while (ks.length > 10) delete all[ks.shift()];
+            lsSet(NS + ':movesByMatch', all);
+        } catch {}
         const el = document.getElementById(UI + 'Log');
         if (el) el.textContent = actionLog.join('\n');
     }
@@ -1420,6 +3409,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
     const setLast = () => updateStatus();
 
     function updateStatus() {
+        smart.draw();
         const el = document.getElementById(UI + 'OpenStatus');
         if (el) {
             const set = getEditSet();
@@ -1448,7 +3438,9 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         if (last) {
             if (pageReady()) {
                 const f = focusNow(), fm = focusMax(), pct = Math.max(0, Math.min(100, Math.round(f / fm * 100)));
-                last.innerHTML = `<span class="tok">🪙 ${tokensNow()}</span><span class="sp-gauge${f >= fm ? ' full' : ''}" title="Bar ${f}/${fm}"><i style="width:${pct}%"></i></span><span>${f >= fm ? '⚡ FULL' : f + '/' + fm}</span>${paused}`;
+                last.innerHTML = usesBaseTurns()
+                    ? '<span class="tok">🪙 ' + tokensNow() + '</span><span>Base · no advanced bar</span>' + paused
+                    : `<span class="tok">🪙 ${tokensNow()}</span><span class="sp-gauge${f >= fm ? ' full' : ''}" title="Bar ${f}/${fm}"><i style="width:${pct}%"></i></span><span>${f >= fm ? '⚡ FULL' : f + '/' + fm}</span>${paused}`;
             } else last.textContent = isLobby() ? 'Setup - applies to your next battle' : 'Waiting for battle data…';
         }
     }
@@ -1457,9 +3449,10 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
     const selCss = 'background:#1f2233; color:#e6e8ff; border:1px solid #333a5c; border-radius:5px; padding:2px; font-size:11px; width:100%;';
 
     // Plan the turns on paper: tokens and bar before/after each turn.
-    // Every skill adds 25 to the bar; after a full-bar move it restarts (see afterFull()).
+    // The projected +25 bar cycle applies only to advanced classes.
     // On a full-bar turn the hit is boosted (and your full-bar skill unlocks).
     function planTurns(seq) {
+        const baseMode = usesBaseTurns();
         let t = 40, f = 0;
         const turns = seq.map(name => {
             const s = findSkillByName(name);
@@ -1474,7 +3467,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
             const spent = ok ? cost : 0;              // if it can't be used, Slash happens instead
             const weakOnBoost = boosted && ok && !full && cost === 0;   // full bar spent on a free hit
             t = Math.min(TOKEN_CAP, t - spent + (spent === 0 ? 3 : 0));   // tokens never go above 40
-            f = nextBar(f);
+            if (!baseMode) f = nextBar(f);
             return { name, ok, why, tokens: t, tokensBefore, boosted, weakOnBoost };
         });
         return { turns, next: { turn: seq.length + 1, tokens: t, bar: f, boosted: f >= 100 } };
@@ -1624,7 +3617,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
                 box.appendChild(row);
             }
 
-            box.appendChild(drawChart(A, Bt, buildName, cmpName));
+            box.appendChild(drawChart(A, Bt));
 
             // one line per build: colour key + total + burst/steady
             [[A, C_THIS, buildName], ...(Bt ? [[Bt, C_CMP, cmpName]] : [])].forEach(([T, c, n]) => {
@@ -1656,7 +3649,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         }
 
         // the line chart (one axis, hover a turn to see the skill and damage)
-        function drawChart(A, Bt, nameA, nameB) {
+        function drawChart(A, Bt) {
             const W = 360, H = 150, L = 38, R = 10, T = 12, Bm = 22;
             const wrap = document.createElement('div');
             wrap.style.cssText = 'position:relative;';
@@ -1761,9 +3754,8 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         const head = document.createElement('button');
         head.type = 'button';
         head.style.cssText = btnCss + 'width:100%; text-align:left; padding:5px 7px; font-weight:700; display:flex; justify-content:space-between;';
-        const label = CLASSES[classKey()] ? CLASSES[classKey()].label : '';
         head.innerHTML = '';
-        const ht = document.createElement('span'); ht.className = 'sp-h'; ht.style.margin = '0'; ht.innerHTML = '<b>2</b>Skill damage <span class="sp-sub">· used to re-plan</span>';
+        const ht = document.createElement('span'); ht.className = 'sp-h'; ht.style.margin = '0'; ht.innerHTML = smart.visible() && getEditSet() === 'solo' ? '<b>2</b>Skill damage <span class="sp-sub">· manual</span>' : '<b>2</b>Skill damage <span class="sp-sub">· used to re-plan</span>';
         const hc = document.createElement('span'); hc.textContent = `${filled}/${skills.length} ${dmgOpen ? '▾' : '▸'}`;
         hc.style.cssText = 'font-weight:400; color:' + (filled === skills.length && skills.length ? '#8fd19e' : '#e8c26a') + ';';
         head.append(ht, hc);
@@ -1944,7 +3936,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         const nextBox = document.createElement('div');
         const legend = document.createElement('div');
         legend.style.cssText = 'font-size:10px; color:#9aa0be; margin-top:3px;';
-        legend.textContent = '⚡ = full bar · red = won\'t work';
+        legend.textContent = usesBaseTurns() ? 'Red = unavailable skill or insufficient tokens' : '⚡ = full bar · red = won\'t work';
 
         const editRow = document.createElement('div');
         editRow.style.cssText = 'display:flex; gap:4px; margin-top:5px;';
@@ -2069,7 +4061,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
             const steps = presetSteps(k);
             note.textContent = steps ? `${steps.length} turns · tap 👁 to see them` : '';   // the status line below already explains "no build"
             note.style.color = '';
-            if (steps) {   // a ⚡ skill placed on a turn where the bar isn't full (e.g. a build made for 5, 10, 15)
+            if (steps && !usesBaseTurns()) {   // a ⚡ skill placed on a turn where the bar isn't full (e.g. a build made for 5, 10, 15)
                 const off = planTurns(steps).turns.map((t, i) => (!t.ok && t.why === 'bar not full yet') ? i + 1 : 0).filter(Boolean);
                 if (off.length) { note.textContent = `⚠️ ⚡ skill on turn ${off.join(', ')} but the bar is full on 5, 9, 13, 17… - edit this build (✏️ → 📋 Copy build)`; note.style.color = '#ffb4a2'; }
             }
@@ -2162,7 +4154,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
             nextBox.style.cssText = 'margin-top:5px; padding:5px 7px; border-radius:7px; font-size:11px; ' +
                 (next.boosted ? 'background:#4a3a12; border:1px solid #e8c26a; color:#ffe7a8;' : 'background:#0f1120; border:1px solid #333a5c;');
             const barTxt = `bar ${next.bar}/100`;
-            nextBox.textContent = next.boosted
+            nextBox.textContent = usesBaseTurns() ? `Next: turn ${next.turn} · 🪙${next.tokens}` : next.boosted
                 ? `Next: turn ${next.turn} · 🪙${next.tokens} · ⚡ FULL BAR - boosted hit, use your strongest skill!`
                 : `Next: turn ${next.turn} · 🪙${next.tokens} · ${barTxt} · ⚡ full in ${until} turn${until === 1 ? '' : 's'}`;
 
@@ -2191,7 +4183,9 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
             const lines = [];
             if (bad) lines.push(`⚠️ ${bad} red turn(s) won't work - Slash will be used there.`);
             if (wasted) lines.push(`⚡ ${wasted} full-bar turn(s) spent on a free hit - a strong skill there hits harder.`);
-            if (!bad && !wasted) lines.push(`✅ All ${plan.turns.length} turns work · ${boosts} full-bar turn${boosts === 1 ? '' : 's'} used well.`);
+            if (!bad && !wasted) lines.push(usesBaseTurns()
+                ? `✅ All ${plan.turns.length} turns work.`
+                : `✅ All ${plan.turns.length} turns work · ${boosts} full-bar turn${boosts === 1 ? '' : 's'} used well.`);
             turnsMsg.style.color = bad ? '#ffb4a2' : (wasted ? '#ffe7a8' : '#8fd19e');
             turnsMsg.textContent = lines.join(' ') + ' (Hover a turn for details.)';
         }
@@ -2262,10 +4256,8 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
 
 
     // =====================================================================
-    // v2.8 SKIN - looks only. Three themes; the choice is saved per browser.
+    // Graphite theme from 3.0.
     // =====================================================================
-    const THEME_KEY = NS + ':theme';
-    const THEMES = [['graphite', 'Graphite'], ['neon', 'Neon'], ['matrix', 'Matrix']];
     const themeNow = () => 'graphite';   // v2.9: Graphite locked in
     function ensureSkin() {
         if (document.getElementById(UI + 'Skin')) return;
@@ -2398,10 +4390,33 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
             try { const btn = document.getElementById('autoPlayBtn'); if (!gameAutoOn() && btn && !btn.disabled) btn.click(); } catch {}
         };
         const toggleLabel = document.createElement('span');
-        toggleLabel.innerHTML = 'Play my turns <span class="sp-sub">' + (isEnabled() ? '· ON' : '· OFF - tick to start') + '</span>';
+        toggleLabel.innerHTML = (archer.handlesClass() ? 'Skill Player plays my turns' : 'Play my turns') + ' <span class="sp-sub">' + (isEnabled() ? '· ON' : '· OFF - tick to start') + '</span>';
         toggleWrap.title = 'Untick to play by hand. This is not the game\'s AUTO PLAY button (that one is switched off so your turns count).';
         toggleWrap.appendChild(toggle);
         toggleWrap.appendChild(toggleLabel);
+
+        const autoSoloWrap = document.createElement('label');
+        autoSoloWrap.className = 'sp-switch';
+        autoSoloWrap.style.cssText = 'display:flex;align-items:flex-start;gap:6px;cursor:pointer;font-size:11px;margin-bottom:6px;';
+        const autoSoloToggle = document.createElement('input');
+        autoSoloToggle.type = 'checkbox';
+        autoSoloToggle.id = UI + 'AutoSoloToggle';
+        autoSoloToggle.checked = autoSoloEnabled();
+        autoSoloToggle.style.marginTop = '2px';
+        autoSoloToggle.onchange = () => {
+            lsSet(AUTO_SOLO_KEY, !!autoSoloToggle.checked);
+            if (!autoSoloToggle.checked){publishSoloReady(false);releaseAutoSoloLease();}
+            setSoloStatus(autoSoloToggle.checked ? 'Auto Solo enabled; waiting for Solo lobby' : 'Auto Solo matchmaking OFF');
+            if (autoSoloToggle.checked && onSoloLobby()) void autoSoloLobbyTick();
+        };
+        const autoSoloText = document.createElement('span');
+        autoSoloText.textContent = '🔁 Auto Solo: queue the next Solo match for me (optional)';
+        autoSoloText.title = 'Automatically finds Solo matches, plays with your Skill Player settings, and returns to the lobby after the result. Party matchmaking stays manual.';
+        autoSoloWrap.append(autoSoloToggle, autoSoloText);
+        const autoSoloStatus = document.createElement('div');
+        autoSoloStatus.id = UI + 'AutoSoloStatus';
+        autoSoloStatus.style.cssText = 'color:#9aa0be;font-size:10px;margin:-2px 0 7px 21px;';
+        autoSoloStatus.textContent = isEnabled() && autoSoloEnabled() ? soloStatus : 'Auto Solo matchmaking OFF';
 
         const last = document.createElement('div');
         last.id = UI + 'Last';
@@ -2497,6 +4512,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         panel.appendChild(title);
         if (folded) {                               // folded: just the on/off switch, tokens and warnings
             panel.appendChild(toggleWrap);
+
             panel.appendChild(last);
             panel.appendChild(buildLoopBox());
             const nEl = document.createElement('div');
@@ -2509,11 +4525,33 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
             loopDraw();
             return;
         }
-        panel.appendChild(typeBox);
+        {   // v4.0.2: just say what was detected - no tabs, no dropdown
+            const tl = document.createElement('div');
+            tl.className = 'sp-sub'; tl.style.cssText = 'font-size:11px;margin:0 0 8px;';
+            tl.textContent = pageReady() ? `This battle: ${autoBattleType() === 'party' ? '👥 Party' : '🗡️ Solo'} (detected automatically)` : 'Solo or Party is detected automatically in each battle';
+            panel.appendChild(tl);
+        }
+        if (archer.supported()) {   // v4.1: choose how your turns are played
+            const own = archer.ownMode();
+            const row = document.createElement('div');
+            row.style.cssText = 'display:flex; gap:4px; margin:0 0 8px;';
+            [['auto', '🧠 Adapted autoplay'], ['own', '📝 My own sequence']].forEach(([v, label]) => {
+                const b = document.createElement('button');
+                b.type = 'button'; b.textContent = label;
+                const on = (v === 'own') === own;
+                b.className = 'sp-tab' + (on ? ' on' : '');
+                b.style.cssText = btnCss + 'flex:1; padding:5px;' + (on ? 'background:#c9a24a; color:#14162a; font-weight:700;' : '');
+                b.onclick = () => { lsSet(NS + ':playMode', v); editSet = null; refreshPanelIfNeeded(true); };
+                row.appendChild(b);
+            });
+            panel.appendChild(row);
+            if (own) { tabs.style.marginBottom = '8px'; panel.appendChild(tabs); }   // edit your Solo and Party builds
+        }
         panel.appendChild(toggleWrap);
+
         panel.appendChild(last);
         panel.appendChild(buildLoopBox());
-        if (getEditSet() === 'party') {   // v2.9: ⚡ Fast party fights (default ON)
+        if (playSet() === 'party' || isLobby()) {   // v2.9 (v4.0.2: shown in the lobby too, so it can be set before a party fight): ⚡ Fast party fights (default ON)
             const fw = document.createElement('label');
             fw.className = 'sp-switch';
             fw.style.cssText = 'display:flex; align-items:flex-start; gap:7px; cursor:pointer;';
@@ -2535,20 +4573,27 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         } else {
             const fw = document.createElement('div');
             fw.className = 'sp-note';
-            fw.textContent = 'AUTO PLAY is kept off, so only your build plays your turns.';
+            fw.textContent = archer.handlesClass() ? 'The game\'s AUTO PLAY stays off, so the Skill Player plays your turns (they count for achievements).' : smart.visible() ? 'Game AUTO PLAY stays off. Smart modes can use any available Grand Mage skill.' : 'AUTO PLAY is kept off, so only your build plays your turns.';
             panel.appendChild(fw);
         }
+        if (EDIT === 'solo' && smart.visible() && !archer.handlesClass()) panel.appendChild(smart.section());
+        const autoArcher = archer.handlesClass();   // v4.0: auto-planned classes get a stats card instead of builds, damage table and ticked list
+        if (autoArcher) panel.appendChild(archer.statsCard());
+        else {
         panel.appendChild(buildOpeningSection());
         panel.appendChild(buildDamageSection());
         panel.appendChild(listHead);
         panel.appendChild(list);
         panel.appendChild(hint);
+        }
 
         // warn when this setup has nothing ticked (it would only ever Slash + full-bar skill)
-        if (!loadSelected(EDIT).length) {
+        if (!autoArcher && !loadSelected(EDIT).length && !(EDIT === 'solo' && smart.visible() && lsGet(NS+':gm31:mode','Hybrid') !== 'Classic')) {
             const empty = document.createElement('div');
             empty.style.cssText = 'margin-top:6px; padding:5px; border-radius:6px; background:#4a3a12; color:#ffe7a8; font-size:10px;';
-            empty.textContent = '⚠️ Nothing ticked: only Slash (and your ⚡ skill on a full bar).';
+            empty.textContent = usesBaseTurns()
+                ? '⚠️ No skills ticked. After the opening, only Slash will be used. Tick Power Slash to keep using it when affordable.'
+                : '⚠️ Nothing ticked: only Slash (and your ⚡ skill on a full bar).';
             panel.appendChild(empty);
         }
 
@@ -2575,6 +4620,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         document.documentElement.appendChild(panel);
         drawNotice();
         updateStatus();
+        smart.draw();
         loopDraw();
     }
 
@@ -2600,8 +4646,8 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
             matchKeys: (() => { try { return Object.keys(stateData.match || {}).join(' '); } catch { return ''; } })(),
             stateKeys: (() => { try { return Object.keys(stateData || {}).join(' '); } catch { return ''; } })(),
             skills: getSkills().map(x => `${x.name}:${x.cost}${Number(x.requires_full_resource || 0) ? '⚡' : ''}:${x.target || ''}`),
-            script: { enabled: isEnabled(), progress: getProgress(), turns: lsGet(TURNS_KEY, null), build: openingSeq(playSet()).length, ticked: loadSelected(playSet()).length },
-            lastMoves: actionLog.length ? actionLog.slice().reverse() : ((lsGet(NS + ':lastBattleMoves', null) || {}).moves || []).slice().reverse(), notice: notice.text,
+            script: { baseMode: usesBaseTurns(), nextStep: openingSeq(playSet())[getProgress().step] || null, enabled: isEnabled(), progress: getProgress(), turns: lsGet(TURNS_KEY, null), build: openingSeq(playSet()).length, ticked: loadSelected(playSet()).length },
+            lastMoves: actionLog.length ? actionLog.slice().reverse() : ((lsGet(NS + ':movesByMatch', {}) || {})[matchKey()] || {}).moves ? (lsGet(NS + ':movesByMatch', {})[matchKey()].moves).slice().reverse() : ((lsGet(NS + ':lastBattleMoves', null) || {}).moves || []).slice().reverse(), notice: notice.text,
         }, null, 1);
     }
     function GM_info_safe() { return SCRIPT_VERSION || '?'; }
@@ -2656,7 +4702,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
             return;
         }
         noBattleSince = 0;
-        const typeSig = pageReady() ? playSet() : '';
+        const typeSig = (pageReady() ? playSet() : '') + (smart.visible() ? ':gm' : '') + (archer.handlesClass() ? ':ar' : '');
         if (typeSig !== lastTypeSig) { lastTypeSig = typeSig; force = true; }
         if (force || !exists || sig !== lastSkillSignature) {
             lastSkillSignature = sig;
@@ -2677,9 +4723,194 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
             (document.body || document.documentElement).appendChild(d);
         } catch {}
     }
+    // Solo damage cards. Read the game's battle log independently of the turn
+    // loop. A blocked attack (0), overkill and a missing value are distinct.
+    function installSoloHitCards() {
+        const widget = 'dagSPv2Hit';
+        const sides = ['enemy', 'ally'];
+        const format = new Intl.NumberFormat('de-DE', { maximumFractionDigits: 0 });
+        const cards = {}, last = {};
+        let battle = '', warned = false;
+
+        function addSkin() {
+            if (document.getElementById(widget + 'Style')) return;
+            const style = document.createElement('style');
+            style.id = widget + 'Style';
+            style.textContent = `
+.dagSPv2Hit {
+    --edge:rgba(255,195,70,.46); --accent:#ffc747; --glow:255,195,70;
+    display:flex; flex-direction:column; align-items:center; justify-content:center;
+    position:relative; flex:none; box-sizing:border-box; width:fit-content; min-width:min(146px,100%);
+    max-width:100%; align-self:center; justify-self:center; grid-column:1/-1;
+    gap:8px; padding:16px 19px 18px; margin:16px auto 4px; border:1px solid var(--edge);
+    border-radius:17px; background:linear-gradient(155deg,#211f22,#141722 88%);
+    box-shadow:0 6px 21px rgba(0,0,0,.24),0 0 17px rgba(var(--glow),.075);
+    font:700 15px/1.26 system-ui,sans-serif; text-align:center; color:#e4d9ca;
+    overflow-wrap:anywhere; pointer-events:none; font-variant-numeric:tabular-nums;
+}
+.dagSPv2Hit[data-side="ally"] {
+    --edge:rgba(255,112,112,.5); --accent:#ff7373; --glow:255,96,96; margin:4px auto 20px;
+    background:linear-gradient(155deg,#1d1b23,#151824 88%);
+}
+.dagSPv2Hit .sp-hit-label {
+    display:flex; align-items:center; gap:5px; padding:8px 13px;
+    background:#10121a; border:1px solid rgba(255,215,140,.18); border-radius:99px;
+    color:var(--accent); letter-spacing:1.15px; font-size:12px; font-weight:800;
+    line-height:1.3; max-width:100%; box-sizing:border-box;
+}
+.dagSPv2Hit .sp-hit-skill { max-width:100%; }
+.dagSPv2Hit .sp-hit-amount {
+    max-width:100%; line-height:1.25; font-size:27px; font-weight:900;
+    color:#ff696e; text-shadow:0 0 13px rgba(255,85,97,.38);
+}
+.dagSPv2Hit[data-zero="true"] .sp-hit-amount { color:#5dabff; text-shadow:0 0 13px rgba(72,157,255,.48); }
+/* Avoid a duplicate if an older Dagorath UI also draws its own damage box. */
+.card-b:has(> .dagSPv2Hit) > .lastHitBox { display:none !important; }
+@media (max-width:620px) {
+    .dagSPv2Hit { min-width:min(118px,100%); padding:11px 9px; gap:6px; font-size:14px; }
+    .dagSPv2Hit .sp-hit-label { padding:6px 8px; font-size:10px; }
+    .dagSPv2Hit .sp-hit-amount { font-size:22px; }
+}
+@media (prefers-reduced-motion:no-preference) {
+    .dagSPv2Hit.sp-hit-new { animation:dagSPHitIn .28s ease-out; }
+    @keyframes dagSPHitIn { from { opacity:.58; transform:translateY(3px) scale(.97); } }
+}`;
+            (document.head || document.documentElement).appendChild(style);
+        }
+
+        function number(value) {
+            if (typeof value === 'string') {
+                const s = value.trim();
+                if (/^\d{1,3}([.,\s]\d{3})+$/.test(s)) value = Number(s.replace(/\D/g,''));
+                else if (/^\d+(?:\.\d+)?$/.test(s)) value = Number(s);
+                else return null;
+            }
+            return Number.isFinite(value) && value >= 0 ? Math.round(value) : null;
+        }
+        function readHit(e, key) {
+            const amount = number(e.formula?.target_damage_dealt) ?? number(e.target?.damage_dealt)
+                ?? number(e.target_damage_dealt) ?? number(e.damage);
+            const before = number(e.target?.hp_before), after = number(e.target?.hp_after);
+            if (amount === null && (before === null || after === null || after > before)) return null;
+            const skill = String(e.skill?.name || e.skill_name || (typeof e.skill === 'string' ? e.skill : '') || 'Attack').trim();
+            const damage = amount ?? (before - after);
+            return { skill, damage, lossOnly: amount === null,
+                signature: JSON.stringify([key, e.turn_no, skill, damage, amount === null]) };
+        }
+        function teamBody(side) {
+            const enemy = side === 'enemy';
+            const formation = document.getElementById(enemy ? 'enemyFormation' : 'allyFormation');
+            return formation?.closest('.card-b') || document.querySelector(enemy ? '#topTeamCard .card-b' : '#bottomTeamCard .card-b')
+                || formation?.parentElement;
+        }
+        function createCard(side) {
+            const box = document.createElement('div');
+            box.className = widget;
+            box.id = widget + (side === 'ally' ? 'Taken' : 'Dealt');
+            box.dataset.side = side;
+            box.setAttribute('role','status');
+            box.setAttribute('aria-atomic','true');
+            const badge = document.createElement('span');
+            badge.className = 'sp-hit-label';
+            badge.textContent = side === 'ally' ? '🛡️ HIT TAKEN' : '💥 LAST HIT';
+            const skill = document.createElement('span');
+            skill.className = 'sp-hit-skill';
+            const amount = document.createElement('span');
+            amount.className = 'sp-hit-amount';
+            box.append(badge, skill, amount);
+            box.addEventListener('animationend', () => box.classList.remove('sp-hit-new'));
+            return { box, skill, amount, signature:null };
+        }
+        function show(side, hit) {
+            const host = teamBody(side);
+            if (!host) return;
+            const card = cards[side] || (cards[side] = createCard(side));
+            const { box, skill, amount } = card;
+            if (box.parentElement !== host) {
+                addSkin();
+                const clone = document.getElementById(box.id);
+                if (clone && clone !== box && clone.classList.contains(widget)) clone.remove();
+                if (side === 'ally') host.prepend(box);
+                else host.appendChild(box);
+            }
+            if (card.signature === hit.signature) return;
+            card.signature = hit.signature;
+            skill.textContent = hit.skill;
+            box.dataset.zero = String(hit.damage === 0);
+            amount.textContent = '-' + format.format(hit.damage);
+            amount.setAttribute('aria-label', (hit.lossOnly ? 'HP lost ' : 'Damage ') + hit.damage);
+            box.classList.add('sp-hit-new');
+        }
+        function clear() {
+            for (const side of sides) {
+                cards[side]?.box.remove();
+                delete cards[side];
+                delete last[side];
+            }
+        }
+        function sync() {
+            try {
+                if (!onSoloBattle() || typeof stateData === 'undefined' || !stateData) {
+                    if (battle) { clear(); battle = ''; }
+                    return;
+                }
+                const m = stateData.match || {};
+                const key = String(m.id || m.match_id || m.active_id || m.battle_id || matchKey());
+                if (key !== battle) { clear(); battle = key; }
+                if (detectBattleType() !== 'solo') { clear(); return; }
+                const log = typeof logDetailsMap !== 'undefined' ? logDetailsMap : null;
+                if (!log) return;
+                const entries = log instanceof Map ? Array.from(log.entries()) : Object.entries(log);
+                const hits = {};
+                for (let i = entries.length - 1; i >= 0 && !(hits.enemy && hits.ally); i--) {
+                    const [id, e] = entries[i];
+                    if (e?.kind !== 'attack') continue;
+                    const side = e.target?.side;
+                    if ((side !== 'enemy' && side !== 'ally') || hits[side]) continue;
+                    if (e.match_id != null && String(e.match_id) !== key && 'm' + e.match_id !== key) continue;
+                    hits[side] = readHit(e,id);
+                }
+                // A short log can lose the other side's last attack between polls.
+                // Keep its confirmed value in this match only, never in storage.
+                for (const side of sides) {
+                    if (hits[side]) last[side] = hits[side];
+                    if (last[side]) show(side, last[side]);
+                }
+            } catch (e) {
+                if (!warned) { warned = true; console.debug('[SkillPlayer] Last hit unavailable', e); }
+            }
+        }
+        sync();
+        setInterval(sync, 333);
+    }
+    if (onSoloBattle()) installSoloHitCards();
+
+
+    // v4.0.4: from the PvP lobby, refresh your crit stats from the Stats page in the background (every 6 h)
+    (async () => {
+        try {
+            if (!isLobby()) return;
+            const c = lsGet(NS + ':archer33:cfg', {}) || {};
+            if (c.critAuto && Date.now() - c.critAuto.at < 6 * 3600000) return;
+            const html = await (await fetch('/stats.php', { credentials: 'same-origin', cache: 'no-store' })).text();
+            const v = dagReadPvpCrit(new DOMParser().parseFromString(html, 'text/html'));
+            if (v) { dagSaveCrit(v, 'background'); refreshPanelIfNeeded(true); }
+        } catch {}
+    })();
     const safeRefresh = () => { try { refreshPanelIfNeeded(); } catch (e) { console.warn('[SkillPlayer] panel failed:', e); showBootError(e); } };
     setInterval(safeRefresh, 1000);
     setTimeout(safeRefresh, 800);
+    // Only the Solo ladder is automatically queued. Party fights stay manual.
+    // v4.1.5: Auto Solo removed; clear anything an older version left behind
+    try { publishSoloReady(false); releaseAutoSoloLease(); } catch {}
+    setInterval(refreshAutoSoloLease, 5000);
+    window.addEventListener('pagehide',()=>{ publishSoloReady(false); smart.observe(true); smart.save(); });
+    window.addEventListener('storage', (e) => {
+        if ((e.key === ENABLED_KEY || e.key === AUTO_SOLO_KEY) && e.newValue !== 'true') {
+            publishSoloReady(false); releaseAutoSoloLease();
+        }
+        if (e.key === AUTO_SOLO_KEY || e.key === ENABLED_KEY) updateAutoSoloPanel();
+    });
 }
 
 // ---------------------------------------------------------------------
@@ -2689,6 +4920,12 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
 // ---------------------------------------------------------------------
 (function () {
     'use strict';
+    if (/^\/stats\.php/i.test(location.pathname)) {   // v4.0.4: read your PvP crit stats whenever you open the Stats page
+        const tryRead = () => { const v = dagReadPvpCrit(document); if (v) dagSaveCrit(v, 'stats page'); return !!v; };
+        let n = 0; const t = setInterval(() => { if (tryRead() || ++n > 20) clearInterval(t); }, 1000);
+        return;
+    }
+    if (!/pvp/i.test(location.pathname)) return;
     let version = '?';
     try { version = GM_info.script.version; } catch {}
     // A tiny badge while starting: if the Skill Player can't start on this browser, it stays and says so
@@ -2708,7 +4945,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
             }, 6000);
         } catch {}
     }
-    const code = '(' + dagSkillPlayerMain.toString() + ')(' + JSON.stringify(version) + ');\n//# sourceURL=Dagorath-PvP-SkillPlayer.page.js';
+    const code = dagReadPvpCrit.toString() + '\n' + dagSaveCrit.toString() + '\n(' + dagSkillPlayerMain.toString() + ')(' + JSON.stringify(version) + ');\n//# sourceURL=Dagorath-PvP-SkillPlayer.page.js';
     // Tampermonkey / Violentmonkey: GM_addElement (works even where page security blocks normal scripts).
     // Other userscript apps (e.g. "Userscripts" for iPhone Safari): GM.addElement or a normal script tag.
     try {
