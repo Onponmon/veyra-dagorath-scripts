@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Dagorath-PvP-SkillPlayer
 // @namespace    http://tampermonkey.net/
-// @version      4.1.7.2
+// @version      4.1.10
 // @updateURL    https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-pvp-skillplayer.user.js
 // @downloadURL  https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-pvp-skillplayer.user.js
 // @description  v4.0: no builds needed for every class (Archer, Assassin, Hunter, Berserker, Paladin, Warrior, Saint, Inquisitor, Cleric, Grand Mage, Magic Knight, Mage) - every move auto-planned from skill numbers, crit stats and learned damage (guaranteed kills, fewest turns to kill, Party area damage). v3.2: Auto Solo off by default, shared-storage-safe history. Grand Mage Solo decisions (Classic, Hybrid, Adaptive), local battle history and damage learning. Includes hit cards, base classes, Party and Auto Solo coordination.
@@ -24,12 +24,8 @@
 // @noframes
 // @run-at       document-idle
 // ==/UserScript==
-
-// Patched copy (Onponmon), based on Dagorath-PvP-SkillPlayer 4.1.7:
-//   4.1.7.1 (2026-12-27): both sites; our solo loop from 3.0.1 carried over ("Run solo matches" queues, plays and
-//   returns to the lobby until the solo tokens are at 0, then switches itself off. Off until pressed; never refills tokens).
-//   4.1.7.2 (2026-12-27): the planner forgot the mark (Judgment Seal etc.) it had just put on the enemy, because the move
-//   was filed under the next turn: a Cleric alternated Seal and Slash and never used Power Slash.
+// 4.1.9: solo loop by Onponmon ("Run solo matches": queues and plays solo matches until your solo tokens are at 0,
+//        then switches itself off; never refills tokens) + veyragame.com. 4.1.8: Seal -> Power Slash fix, enemy healing.
 
 // v4.0.4: read "Combined critical chance" and "Critical damage multiplier" of the PvP Attack Set
 // (Stats page → Pet & combat breakdown). Works on a live page or on a background-fetched copy.
@@ -2173,13 +2169,35 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
             try { if (typeof selectedTargetKey !== 'undefined' && selectedTargetKey) { const t = all.find(u => String(u.key) === String(selectedTargetKey)); if (t) return t; } } catch {}
             return all[0] || null;
         }
+        /* v4.1.8: enemy healing per turn = what you dealt since your last turn (your damage_dealt counter)
+           minus how much HP he actually lost. Kill estimates and plans now count it (a healing Cleric
+           sat at 40-70K for 30 turns while it kept saying 'kill in ~20 turns'). */
+        let healTrack = { match: null, key: null, hp: null, dealt: null, samples: [] };
+        function updateHeal() {
+            try {
+                const me = myUnit(), f = foe(); if (!me || !f) return;
+                const dealt = numv(me.damage_dealt), hpNow = numv(f.hp); if (dealt == null || hpNow == null) return;
+                if (healTrack.match !== matchKey() || healTrack.key !== String(f.key)) healTrack = { match: matchKey(), key: String(f.key), hp: hpNow, dealt, samples: [] };
+                else if (dealt !== healTrack.dealt || hpNow !== healTrack.hp) {
+                    const d = dealt - healTrack.dealt, lost = healTrack.hp - hpNow;
+                    if (d >= 0) { healTrack.samples.push(Math.max(0, d - lost)); if (healTrack.samples.length > 6) healTrack.samples.shift(); }
+                    healTrack.hp = hpNow; healTrack.dealt = dealt;
+                }
+            } catch {}
+        }
+        function healPerTurn() {
+            if (healTrack.match !== matchKey() || healTrack.samples.length < 2) return 0;
+            return healTrack.samples.reduce((a, b) => a + b, 0) / healTrack.samples.length;
+        }
         const poisoned = (u) => { try { return /poison/i.test(String(u.effect_badge || '') + ' ' + JSON.stringify(u.effects || '')); } catch { return false; } };
         const numv = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
         // remember the mark your last move put on the target (Brand, Seal, Death Mark, Rupture, Bloom, Pact, Condemn)
         let lastPick = null, lastMove = null;
-        function played(name, turn) {   // 4.1.7.2: turn = the turn it was played on (the counter may already have moved on)
+        function played(name, turn) {
             if (rains.match !== matchKey()) rains = { match: matchKey(), turns: [] };
-            const t = turn !== undefined ? turn : turnNo();
+            // v4.1.8: the turn the move was MADE on - by now turnNo() may already be the next turn, which lost
+            // the mark for the next move (Cleric never played Seal -> Power Slash; Volley rain counted a turn late)
+            const t = turn != null ? turn : turnNo();
             const row = T[norm(name)] || {};
             lastMove = { match: matchKey(), turn: t, applies: row.applies || null,
                 condemn: cls() === 'inquisitor' && !!lastPick && norm(lastPick.name) === norm(name) && lastPick.f0 >= 100 && row.x > 0 };
@@ -2429,14 +2447,24 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
                 learnUnit(ctx.c);
                 if (!(unit > 0)) { const su = Number(lsGet(ROOT + 'unit', 0)); if (su > 0) unit = su; }
                 const hp = ctx.hp;
+                // 0) v4.1.10 Archer vs the Cleric family (Cleric, Saint, Inquisitor): they can revive, so a 'kill' is not the end -
+                //    only Piercing Starshot ever spends tokens (on a full bar), Slash otherwise, so the next Starshot is
+                //    there after the revive. No Volley / Deadeye even for a 'guaranteed kill'.
+                let vsClericFam = false; try { vsClericFam = !party && ctx.k === 'archer' && opponentBase() === 'cleric'; } catch {}
+                if (vsClericFam) {
+                    const star = ctx.opt.find(o => norm(o.s.name) === 'piercing starshot' && canAfford(o.s));
+                    const slash = ctx.opt.find(o => norm(o.s.name) === 'slash');
+                    const ch = ctx.f0 >= 100 && star ? star : slash;
+                    if (ch) return go(ch, `vs Cleric/Saint/Inquisitor (can revive) · ${ch.s.name}${ch === slash && ctx.f0 >= 100 ? ' (saving for Starshot)' : ''}`);
+                }
                 // 1) guaranteed kill THIS turn (non-crit)
                 let fl = null, gt = -1;
                 if (unit > 0 && hp > 0) {
-                    const need = hp * 1.05 / unit;
+                    const need = hp * 1.05 / unit, H = previewing ? healPerTurn() : (updateHeal(), healPerTurn());
                     // v4.0.13: kill checks count damage on THIS target only - not Volley rain / splash on all enemies
                     const kctx = { ...ctx, N: 1 };
                     fl = plan(kctx, 3, true);
-                    gt = fl.findIndex(x => x.best >= need);
+                    gt = fl.findIndex((x, i) => x.best >= need + H * i / unit);   // v4.1.8: he heals between your turns
                     // v4.1.6 Party, 2+ enemies alive, full bar next turn: if a full-bar Volley next turn still kills him for
                     // sure, Slash now and wait - same kill, plus full-bar rain on all the others
                     if (ctx.k === 'archer' && (ctx.N || 1) > 1 && !ctx.base && ctx.f0 < 100 && nextBar(ctx.f0) >= 100) {
@@ -2475,8 +2503,10 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
                 // 3) Solo: fewest turns to kill the enemy's real HP - but never longer than you'll survive
                 if (!party && unit > 0 && hp > 0) {
                     const ex = plan(ctx, 40, false), need = hp / unit;   // v4.0.6: no spare - re-planning every turn absorbs bad luck
-                    const t = ex.findIndex(x => x.best >= need);
-                    let pickT = t >= 0 ? t : Math.min(23, ex.length - 1), mode = t >= 0 ? 'kill in ~' + (t + 1) + ' turns' : 'max damage';
+                    const H = healPerTurn(), hNote = H > 0 ? ` (he heals ~${H >= 1000 ? (H / 1000).toFixed(1) + 'K' : Math.round(H)}/turn)` : '';
+                    // v4.1.8: count his healing - the plan that out-damages it soonest (banking tokens for a burst if needed)
+                    const t = ex.findIndex((x, i) => x.best >= need + H * i / unit);
+                    let pickT = t >= 0 ? t : Math.min(23, ex.length - 1), mode = (t >= 0 ? 'kill in ~' + (t + 1) + ' turns' : (H > 0 ? 'his healing outpaces your damage → max damage' : 'max damage')) + hNote;
                     // v4.0.12: if you won't live to finish him, don't die on unspent tokens - most damage over the turns you
                     // have left (at least 2, so 'Slash now, full-bar hit next' still counts; no cheap fillers - see LEAN).
                     const S = survivalTurns(false);
