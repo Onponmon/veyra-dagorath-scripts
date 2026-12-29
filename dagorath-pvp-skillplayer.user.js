@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Dagorath-PvP-SkillPlayer
 // @namespace    http://tampermonkey.net/
-// @version      4.1.10
+// @version      4.1.10.1
 // @updateURL    https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-pvp-skillplayer.user.js
 // @downloadURL  https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-pvp-skillplayer.user.js
 // @description  v4.0: no builds needed for every class (Archer, Assassin, Hunter, Berserker, Paladin, Warrior, Saint, Inquisitor, Cleric, Grand Mage, Magic Knight, Mage) - every move auto-planned from skill numbers, crit stats and learned damage (guaranteed kills, fewest turns to kill, Party area damage). v3.2: Auto Solo off by default, shared-storage-safe history. Grand Mage Solo decisions (Classic, Hybrid, Adaptive), local battle history and damage learning. Includes hit cards, base classes, Party and Auto Solo coordination.
@@ -24,6 +24,9 @@
 // @noframes
 // @run-at       document-idle
 // ==/UserScript==
+// Patched copy (Onponmon), based on Dagorath-PvP-SkillPlayer 4.1.10. Our change is marked "4.1.10.1":
+//   4.1.10.1 (2026-12-28), phones only: the panel sits above the Mobile Interface's bottom bar and under the game's menus
+//   and dialogs; folded, it is one small row (on/off + tokens, solo loop button). Computers: exactly as in 4.1.10.
 // 4.1.9: solo loop by Onponmon ("Run solo matches": queues and plays solo matches until your solo tokens are at 0,
 //        then switches itself off; never refills tokens) + veyragame.com. 4.1.8: Seal -> Power Slash fix, enemy healing.
 
@@ -122,6 +125,9 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
 
     const NS = 'dagPvpSkillPlayer';
     const SELECTED_KEY = NS + ':selectedSkills';   // array of skill id strings, priority order
+    // 4.1.10.1: phone layout (same gate as the Mobile Interface); everything below that uses it is undone when it stops matching
+    const PHONE = '(max-width: 600px), (orientation: landscape) and (max-height: 500px) and (pointer: coarse)';
+    const phoneMq = window.matchMedia(PHONE);
     const UI = 'dagSPv2';                            // our own panel ids (old copies used 'dagPvpSkillPlayer')
     const LEGACY_ENABLED_KEY = NS + ':enabled';      // on/off switch shared by the OLD skill players
     const ENABLED_KEY = NS + ':v2:enabled';          // our own on/off switch
@@ -2956,7 +2962,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         const score = `${st.played || 0} played, ${st.won || 0} won`;
         el.textContent = st.on ? `${lp.text || 'Starting'} · ${score}`
             : st.why ? `Stopped ${new Date(st.endAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}: ${st.why} · ${score}`
-            : 'Plays solo matches until your tokens run out, then stops.';
+            : el.dataset.mini ? '' : 'Plays solo matches until your tokens run out, then stops.';   // 4.1.10.1: mini
     }
     function buildLoopBox() {
         const on = loopOn();
@@ -3473,6 +3479,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
                     : `<span class="tok">🪙 ${tokensNow()}</span><span class="sp-gauge${f >= fm ? ' full' : ''}" title="Bar ${f}/${fm}"><i style="width:${pct}%"></i></span><span>${f >= fm ? '⚡ FULL' : f + '/' + fm}</span>${paused}`;
             } else last.textContent = isLobby() ? 'Setup - applies to your next battle' : 'Waiting for battle data…';
         }
+        drawMini();   // 4.1.10.1
     }
 
     const btnCss = 'background:#2d3154; color:#e6e8ff; border:none; border-radius:5px; padding:3px 6px; cursor:pointer; font-size:11px;';
@@ -4332,9 +4339,52 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
 #${UI}Panel.sp #${UI}Notice{background:var(--field)!important;border:1px solid var(--accent)!important;color:var(--text)!important}
 #${UI}Panel.sp .sp-foot{display:flex;align-items:center;gap:6px;margin-top:8px;padding-top:7px;border-top:1px solid var(--line);font-size:10px;color:var(--mute)}
 #${UI}Panel.sp .sp-foot select{width:auto!important;font-size:10px!important;padding:1px 3px!important}
+/* 4.1.10.1 phones: --vmi-sheet-h = height of the Mobile Interface's bottom bar (0 without it). z-index: under that bar (9990), the game's dialogs (9999) and side menu. */
+@media ${PHONE}{
+#${UI}Panel.sp{bottom:max(calc(var(--vmi-sheet-h,0px) + 6px),8px,env(safe-area-inset-bottom,0px))!important;z-index:9980!important;box-sizing:border-box!important;
+  max-height:min(72vh,680px,calc(100vh - var(--vmi-sheet-h,0px) - 70px))!important;max-height:min(72dvh,680px,calc(100dvh - var(--vmi-sheet-h,0px) - 70px))!important}
+#${UI}Panel.sp .sp-title{min-height:30px}
+#${UI}Panel.sp.sp-mini{width:auto!important;max-width:min(272px,calc(100vw - 16px))!important;padding:4px!important;border-radius:12px!important;-webkit-text-size-adjust:100%}
+#${UI}Panel.sp .sp-mini-row{display:flex;gap:4px;justify-content:flex-end}
+#${UI}Panel.sp .sp-mini-row button{flex:1 0 auto;width:auto!important;height:44px;padding:0 11px!important;margin:0!important;border-radius:9px!important;font:700 12px/1 var(--font)!important;white-space:nowrap;touch-action:manipulation}
+#${UI}Panel.sp .sp-mini-row button.sp-off{color:var(--accent)!important}
+#${UI}Panel.sp .sp-mini-row button.sp-stop{background:#6b2b2b!important}
+#${UI}Panel.sp.sp-mini #${UI}LoopStat{width:0;min-width:100%;padding:0 4px;margin:4px 0 2px!important}
+#${UI}Panel.sp.sp-mini #${UI}LoopStat:empty{display:none}
+#${UI}Panel.sp.sp-mini #${UI}Notice{width:0;min-width:100%;margin-top:4px;max-height:60px;overflow:auto}
+}
 `;
         (document.head || document.documentElement).appendChild(st);
     }
+
+    // 4.1.10.1: the folded panel on phones, one 44px row: [⚔️ ON · 🪙 13 ▴] opens the panel, [🔁 Solo] / [⏹ Stop] is the solo loop.
+    function buildMini(panel) {
+        panel.classList.add('sp-mini');
+        const row = document.createElement('div');
+        row.className = 'sp-mini-row';
+        const open = document.createElement('button');
+        open.type = 'button'; open.id = UI + 'Mini';
+        open.setAttribute('aria-label', 'Open the Skill Player panel');
+        open.onclick = () => { lsSet(UI + ':folded', false); refreshPanelIfNeeded(true); };
+        const [btn, stat] = buildLoopBox().children;
+        btn.setAttribute('aria-label', btn.textContent.replace(/^\S+\s/, ''));
+        btn.textContent = loopOn() ? '⏹ Stop' : '🔁 Solo';
+        btn.classList.toggle('sp-stop', loopOn());
+        stat.dataset.mini = '1';                    // no explanation line while the loop is idle
+        row.append(open, btn);
+        const note = document.createElement('div');
+        note.id = UI + 'Notice';
+        note.style.cssText = 'display:none; padding:4px 6px; border-radius:6px; background:#2a2440; color:#e6d8ff; font-size:10px;';
+        panel.append(row, stat, note);
+    }
+    function drawMini() {
+        const el = document.getElementById(UI + 'Mini');
+        if (!el) return;
+        const on = isEnabled(), text = '⚔️ ' + (on ? 'ON' : 'OFF') + (pageReady() ? ' · 🪙 ' + tokensNow() : '') + ' ▴';
+        if (el.textContent !== text) el.textContent = text;
+        el.classList.toggle('sp-off', !on);
+    }
+    try { phoneMq.addEventListener('change', () => refreshPanelIfNeeded(true)); } catch {}
 
     function buildPanel(skills) {
         let panel = document.getElementById(UI + 'Panel');
@@ -4539,6 +4589,14 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         hint.style.cssText = 'margin-top:8px; font-size:10px; color:#9aa0be;';
         hint.textContent = 'Used once your build\'s turns are done: tick skills, top = first. Changes apply from your next move.';
 
+        if (folded && phoneMq.matches) {            // 4.1.10.1
+            buildMini(panel);
+            document.documentElement.appendChild(panel);
+            drawNotice();
+            updateStatus();
+            loopDraw();
+            return;
+        }
         panel.appendChild(title);
         if (folded) {                               // folded: just the on/off switch, tokens and warnings
             panel.appendChild(toggleWrap);

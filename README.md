@@ -10,8 +10,9 @@ unofficial: if the Dagorath Alliance wants it taken down, it will be.
   www.veyragame.com. `@updateURL` / `@downloadURL` point at this repo instead of the original source.
   Names are unchanged, so installing a copy replaces the original in Tampermonkey / Stay.
 - **Dagorath-UI only:** 8 links written as `https://demonicscans.org/…` now point at the site you are on.
-- **PvP-SkillPlayer (4.1.10):** only the update links. The "Run solo matches" button and the Judgment Seal fix that were
-  added here are part of the Dagorath Alliance's own version since 4.1.9.
+- **PvP-SkillPlayer (4.1.10.1):** on phones the panel sits above the Mobile Interface's bottom bar and folds to one small
+  row. Nothing changes on a computer. The "Run solo matches" button and the Judgment Seal fix that were added here are
+  part of the Dagorath Alliance's own version since 4.1.9.
 - **Dungeon only (5.1.4.5):** it no longer runs inside the game's pop-up windows (expeditions etc.), so its menu button
   shows on the main page only. Shadowbridge fixes: option C hits ordinary mobs too, the boss starts sooner and tops up
   stamina (within your "Large pots" number) before joining, your own damage targets work for treat mobs and the boss,
@@ -28,7 +29,7 @@ Open a link with Tampermonkey (computer) or Stay (iPhone: Stay → + → install
 | Script | Version | Install | Notes |
 | --- | --- | --- | --- |
 | Dagorath-Dungeon + Gribble Farmer + Auto-Join Cube + Auto Shadow Army Progression | 5.1.4.5 | [dagorath-dungeon.user.js](https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-dungeon.user.js) | Dungeon menu (top right). Out of the box it farms an active Shadowbridge, auto-joins Polyhedral Crystal (Cube) PvP and turns Shadow Army on for each new Polyhedral: switch off what you don't want in its menu. |
-| Dagorath-PvP-SkillPlayer | 4.1.10 | [dagorath-pvp-skillplayer.user.js](https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-pvp-skillplayer.user.js) | Plays your PvP turns and plans each move itself (no build needed; "My own sequence" plays your build instead). On as soon as installed. Turns the game's AUTO PLAY off. "Run solo matches" queues and plays solo matches until your tokens run out (off until pressed). |
+| Dagorath-PvP-SkillPlayer | 4.1.10.1 | [dagorath-pvp-skillplayer.user.js](https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-pvp-skillplayer.user.js) | Plays your PvP turns and plans each move itself (no build needed; "My own sequence" plays your build instead). On as soon as installed. Turns the game's AUTO PLAY off. "Run solo matches" queues and plays solo matches until your tokens run out (off until pressed). |
 | Dagorath - Dragon Realm Expedition Auto (after manual start) | 0.1.56 | [dagorath-expedition-auto.user.js](https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-expedition-auto.user.js) | Dragon Realm expedition runs, only after you start a run yourself. |
 | Dagorath-UI | 5.2 | [dagorath-ui.user.js](https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-ui.user.js) | Theme, side links, "∞ Select Visible", Strategic Attack and the Auto PvP button (settings drawer bottom right; everything can be switched off there). Auto PvP needs Loot-Shadow and Dungeon. |
 | Dagorath-Loot-Shadow-Links + Quest Timer & AutoQuest | 5.2 | [dagorath-loot-shadow.user.js](https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-loot-shadow.user.js) | Loot links, quest timer and AutoQuest (accepts and finishes adventurer quests by itself when the timer reads Ready; ⏸ pauses until the next page load). |
