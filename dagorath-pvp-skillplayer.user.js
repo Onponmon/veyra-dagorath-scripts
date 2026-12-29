@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Dagorath-PvP-SkillPlayer
 // @namespace    http://tampermonkey.net/
-// @version      4.1.10.1
+// @version      4.1.10.2
 // @updateURL    https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-pvp-skillplayer.user.js
 // @downloadURL  https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-pvp-skillplayer.user.js
 // @description  v4.0: no builds needed for every class (Archer, Assassin, Hunter, Berserker, Paladin, Warrior, Saint, Inquisitor, Cleric, Grand Mage, Magic Knight, Mage) - every move auto-planned from skill numbers, crit stats and learned damage (guaranteed kills, fewest turns to kill, Party area damage). v3.2: Auto Solo off by default, shared-storage-safe history. Grand Mage Solo decisions (Classic, Hybrid, Adaptive), local battle history and damage learning. Includes hit cards, base classes, Party and Auto Solo coordination.
@@ -24,9 +24,11 @@
 // @noframes
 // @run-at       document-idle
 // ==/UserScript==
-// Patched copy (Onponmon), based on Dagorath-PvP-SkillPlayer 4.1.10. Our change is marked "4.1.10.1":
+// Patched copy (Onponmon), based on Dagorath-PvP-SkillPlayer 4.1.10. Our changes are marked "4.1.10.1" and "4.1.10.2":
 //   4.1.10.1 (2026-12-28), phones only: the panel sits above the Mobile Interface's bottom bar and under the game's menus
 //   and dialogs; folded, it is one small row (on/off + tokens, solo loop button). Computers: exactly as in 4.1.10.
+//   4.1.10.2 (2026-12-29), phones only: the folded button says what it is ("Skill Player ▴ / Plays your turns" instead of
+//   "ON · 🪙 13 ▴"); the "Hit taken" / "Last hit" cards are one line under each fighter; the page ends above the folded panel.
 // 4.1.9: solo loop by Onponmon ("Run solo matches": queues and plays solo matches until your solo tokens are at 0,
 //        then switches itself off; never refills tokens) + veyragame.com. 4.1.8: Seal -> Power Slash fix, enemy healing.
 
@@ -4339,15 +4341,18 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
 #${UI}Panel.sp #${UI}Notice{background:var(--field)!important;border:1px solid var(--accent)!important;color:var(--text)!important}
 #${UI}Panel.sp .sp-foot{display:flex;align-items:center;gap:6px;margin-top:8px;padding-top:7px;border-top:1px solid var(--line);font-size:10px;color:var(--mute)}
 #${UI}Panel.sp .sp-foot select{width:auto!important;font-size:10px!important;padding:1px 3px!important}
-/* 4.1.10.1 phones: --vmi-sheet-h = height of the Mobile Interface's bottom bar (0 without it). z-index: under that bar (9990), the game's dialogs (9999) and side menu. */
+/* 4.1.10.1 phones: --vmi-sheet-h = height of the Mobile Interface's bottom bar; without it 60px, the game's round buttons (4.1.10.2). z-index: under that bar (9990), the game's dialogs (9999) and side menu. */
 @media ${PHONE}{
-#${UI}Panel.sp{bottom:max(calc(var(--vmi-sheet-h,0px) + 6px),8px,env(safe-area-inset-bottom,0px))!important;z-index:9980!important;box-sizing:border-box!important;
-  max-height:min(72vh,680px,calc(100vh - var(--vmi-sheet-h,0px) - 70px))!important;max-height:min(72dvh,680px,calc(100dvh - var(--vmi-sheet-h,0px) - 70px))!important}
+#${UI}Panel.sp{bottom:max(calc(var(--vmi-sheet-h,60px) + 6px),8px,env(safe-area-inset-bottom,0px))!important;z-index:9980!important;box-sizing:border-box!important;
+  max-height:min(72vh,680px,calc(100vh - var(--vmi-sheet-h,60px) - 70px))!important;max-height:min(72dvh,680px,calc(100dvh - var(--vmi-sheet-h,60px) - 70px))!important}
 #${UI}Panel.sp .sp-title{min-height:30px}
 #${UI}Panel.sp.sp-mini{width:auto!important;max-width:min(272px,calc(100vw - 16px))!important;padding:4px!important;border-radius:12px!important;-webkit-text-size-adjust:100%}
 #${UI}Panel.sp .sp-mini-row{display:flex;gap:4px;justify-content:flex-end}
 #${UI}Panel.sp .sp-mini-row button{flex:1 0 auto;width:auto!important;height:44px;padding:0 11px!important;margin:0!important;border-radius:9px!important;font:700 12px/1 var(--font)!important;white-space:nowrap;touch-action:manipulation}
-#${UI}Panel.sp .sp-mini-row button.sp-off{color:var(--accent)!important}
+#${UI}Panel.sp #${UI}Mini{display:flex;flex-direction:column;align-items:flex-start;justify-content:center;gap:4px}
+#${UI}Panel.sp #${UI}Mini b{font-size:12px;line-height:1}
+#${UI}Panel.sp #${UI}Mini small{font-size:10px;line-height:1;font-weight:500;color:var(--mute)}
+#${UI}Panel.sp #${UI}Mini.sp-off small{color:var(--accent);font-weight:700}
 #${UI}Panel.sp .sp-mini-row button.sp-stop{background:#6b2b2b!important}
 #${UI}Panel.sp.sp-mini #${UI}LoopStat{width:0;min-width:100%;padding:0 4px;margin:4px 0 2px!important}
 #${UI}Panel.sp.sp-mini #${UI}LoopStat:empty{display:none}
@@ -4357,18 +4362,20 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         (document.head || document.documentElement).appendChild(st);
     }
 
-    // 4.1.10.1: the folded panel on phones, one 44px row: [⚔️ ON · 🪙 13 ▴] opens the panel, [🔁 Solo] / [⏹ Stop] is the solo loop.
+    // 4.1.10.1: the folded panel on phones, one 44px row: [⚔️ Skill Player ▴ / Plays your turns] opens the panel, [🔁 Run solo] / [⏹ Stop] is the solo loop.
     function buildMini(panel) {
         panel.classList.add('sp-mini');
         const row = document.createElement('div');
         row.className = 'sp-mini-row';
         const open = document.createElement('button');
         open.type = 'button'; open.id = UI + 'Mini';
-        open.setAttribute('aria-label', 'Open the Skill Player panel');
+        const name = document.createElement('b'), state = document.createElement('small');   // 4.1.10.2
+        name.textContent = '⚔️ Skill Player ▴'; state.id = UI + 'MiniState';
+        open.append(name, state);
         open.onclick = () => { lsSet(UI + ':folded', false); refreshPanelIfNeeded(true); };
         const [btn, stat] = buildLoopBox().children;
         btn.setAttribute('aria-label', btn.textContent.replace(/^\S+\s/, ''));
-        btn.textContent = loopOn() ? '⏹ Stop' : '🔁 Solo';
+        btn.textContent = loopOn() ? '⏹ Stop' : '🔁 Run solo';
         btn.classList.toggle('sp-stop', loopOn());
         stat.dataset.mini = '1';                    // no explanation line while the loop is idle
         row.append(open, btn);
@@ -4378,11 +4385,21 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         panel.append(row, stat, note);
     }
     function drawMini() {
-        const el = document.getElementById(UI + 'Mini');
+        const el = document.getElementById(UI + 'MiniState');
+        miniRoom();
         if (!el) return;
-        const on = isEnabled(), text = '⚔️ ' + (on ? 'ON' : 'OFF') + (pageReady() ? ' · 🪙 ' + tokensNow() : '') + ' ▴';
+        const on = isEnabled(), text = on ? 'Plays your turns' : 'Off: you play';
         if (el.textContent !== text) el.textContent = text;
-        el.classList.toggle('sp-off', !on);
+        el.parentElement.classList.toggle('sp-off', !on);
+    }
+    // 4.1.10.2: the folded panel's height, for the Mobile Interface: it keeps that much room free at the end of the page.
+    var roomNow = '';   // var: may be read while the script is still starting
+    function miniRoom() {
+        const p = document.querySelector('#' + UI + 'Panel.sp-mini'), h = p ? Math.ceil(p.getBoundingClientRect().height + 6) + 'px' : '';
+        if (h === roomNow) return;
+        roomNow = h;
+        if (h) document.documentElement.style.setProperty('--vmi-float-h', h);
+        else document.documentElement.style.removeProperty('--vmi-float-h');
     }
     try { phoneMq.addEventListener('change', () => refreshPanelIfNeeded(true)); } catch {}
 
@@ -4595,6 +4612,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
             drawNotice();
             updateStatus();
             loopDraw();
+            miniRoom();                             // 4.1.10.2: measured with the loop's line in it
             return;
         }
         panel.appendChild(title);
@@ -4858,6 +4876,17 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
     .dagSPv2Hit { min-width:min(118px,100%); padding:11px 9px; gap:6px; font-size:14px; }
     .dagSPv2Hit .sp-hit-label { padding:6px 8px; font-size:10px; }
     .dagSPv2Hit .sp-hit-amount { font-size:22px; }
+}
+/* 4.1.10.2 phones: one short line under the fighter (label over the skill, damage on the right) instead of a tall card */
+@media ${PHONE} {
+    .card-b:has(> .dagSPv2Hit) { display:flex !important; flex-direction:column !important; }
+    .dagSPv2Hit, .dagSPv2Hit[data-side] {
+        order:1; display:grid; grid-template-columns:minmax(0,1fr) auto; gap:0 6px; align-items:center; align-self:stretch; box-sizing:border-box;
+        width:auto; min-width:0; margin:4px; padding:4px 8px; border-radius:10px; text-align:left; font-size:12px; line-height:1.3;
+    }
+    .dagSPv2Hit .sp-hit-label { padding:0; border:0; background:none; font-size:9px; letter-spacing:.04em; white-space:nowrap; }
+    .dagSPv2Hit .sp-hit-skill { grid-row:2; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .dagSPv2Hit .sp-hit-amount { grid-column:2; grid-row:1 / span 2; font-size:16px; text-shadow:none; }
 }
 @media (prefers-reduced-motion:no-preference) {
     .dagSPv2Hit.sp-hit-new { animation:dagSPHitIn .28s ease-out; }
