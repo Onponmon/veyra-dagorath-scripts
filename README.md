@@ -26,7 +26,7 @@ You need Tampermonkey (computer) or Stay (iPhone: Stay → + → install from li
 | --- | --- | --- | --- |
 | Dungeon | 5.1.4.5 | Computer | [dagorath-dungeon.user.js](https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-dungeon.user.js) |
 | PvP-SkillPlayer | 4.1.10.2 | Computer, iPhone | [dagorath-pvp-skillplayer.user.js](https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-pvp-skillplayer.user.js) |
-| Expedition Auto | 0.1.56 | Computer, iPhone | [dagorath-expedition-auto.user.js](https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-expedition-auto.user.js) |
+| Expedition Auto | 0.1.56.1 | Computer, iPhone | [dagorath-expedition-auto.user.js](https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-expedition-auto.user.js) |
 | UI | 5.2 | Computer | [dagorath-ui.user.js](https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-ui.user.js) |
 | Loot-Shadow | 5.2 | Computer | [dagorath-loot-shadow.user.js](https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-loot-shadow.user.js) |
 
@@ -61,6 +61,8 @@ You need Tampermonkey (computer) or Stay (iPhone: Stay → + → install from li
 - **All five:** they run on demonicscans.org and veyragame.com, with and without www. Updates come from this repo.
   Names are unchanged, so installing a copy replaces the original in Tampermonkey / Stay.
 - **UI:** 8 links written as `https://demonicscans.org/…` now point at the site you are on.
+- **Expedition Auto (0.1.56.1):** recognises the vault question ("Decipher the vault entrance"). It votes when it knows the
+  answer; otherwise it beeps, marks the tab title and leaves the vote to you. Before, the question timed out.
 - **PvP-SkillPlayer (4.1.10.2):** phones only. The panel sits above the bottom buttons and folds to one small row, and the
   "Hit taken" / "Last hit" cards are one line each.
 - **Dungeon (5.1.4.5, based on 5.1.4):**

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Dagorath - Dragon Realm Expedition Auto (after manual start)
 // @namespace    urn:dagorath:dragon-expedition-auto
-// @version      0.1.56
+// @version      0.1.56.1
 // @updateURL    https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-expedition-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-expedition-auto.user.js
 // @description  v0.1.56 - Guard on self Silence or a skill-blocking Interrupt. Yellow tile forecasts allow End turn after movement is resolved.
@@ -71,6 +71,9 @@
   window.__dagExpeditionAutoV0154 = true;
   window.__dagExpeditionAutoV0155 = true;
   window.__dagExpeditionAutoV0156 = true;
+  // 0.1.56.1 (2026-12-30, Veyra userscripts copy, not Dagorath): the vault question ("Decipher the vault
+  // entrance") is recognised. A known question is answered once (VAULT_ANSWERS); any other one is left to the
+  // player: sound, "VAULT QUESTION" in the tab title, question and options in the log. Before, it timed out.
   // 0.1.56: Guard on a current self-only Silence, or Interrupt with blocked
   // skill cards. Keep escape moves, native acknowledgements and red warnings.
   // Yellow markers elsewhere no longer delay a finished turn.
@@ -251,7 +254,7 @@
   // adjacent enemies, moving before attacking to create/improve a cluster.
   // With exactly one adjacent enemy, use ready Armor Break (subject to a
   // temporary safety cooldown after two unconfirmed requests), else Cleave.
-  const VERSION = '0.1.56';
+  const VERSION = '0.1.56.1';
   const NS = 'dag-exp-auto-v01';
   const LEASE_KEY = 'dagorath_dungeon_mutation_owner_v422';
   const GLOBAL_OWNER = 'dagorath_global_attack_owner';
@@ -282,7 +285,7 @@
   const STOP_PATTERNS = /expedition (has fallen|time expired|was completed|completed|succeeded)|the expedition ran out of time|return to lodge|victory(?:!|\b)/i;
   const isClownMode = () => location.pathname==='/event_hunt.php' &&
     new URLSearchParams(location.search).get('mode')==='clown';
-  const PHASE_MARKERS = /(?:\bdepth\s*\d+\b|\brun level\s*\d+\b|\bsection\s*\d+\s*\/\s*\d+\b|\bact now\b|\benter battle\b|\ba stronger resolve\b|\bwhich passage will you take\b|\bthe spoils of battle\b)/i;
+  const PHASE_MARKERS = /(?:\bdepth\s*\d+\b|\brun level\s*\d+\b|\bsection\s*\d+\s*\/\s*\d+\b|\bact now\b|\benter battle\b|\ba stronger resolve\b|\bwhich passage will you take\b|\bdecipher the vault entrance\b|\bthe spoils of battle\b)/i;
   const clownNoEscapeRounds = new Set();
   const SKILLS = {
     Mage: ['Chain Bolt', 'Frost Bind', 'Arcane Bolt'],
@@ -877,8 +880,77 @@
     return true;
   }
 
+  // Vault question (0.1.56.1). Same two native vote buttons as a route vote, other heading, one right answer.
+  // Add an entry only for an answer seen to open the vault: `is` checks heading + question + options,
+  // `pick` must match exactly one of the two option titles.
+  const VAULT_HEADING = /^decipher the vault entrance$/i;
+  const VAULT_ANSWERS = [
+    {name:'six wings', is:t=>/\bwing/i.test(t) && /\b(?:four|4)\b/i.test(t), pick:/\b(?:six|6)\b/i}
+  ];
+  let vault = null;
+  let vaultPageTitle = null;
+
+  function vaultAlert(on) {
+    if(on){
+      if(vaultPageTitle!==null)return;
+      vaultPageTitle=document.title;
+      document.title='❗ VAULT QUESTION';
+      try {
+        const Ctx=window.AudioContext||window.webkitAudioContext,ctx=new Ctx();
+        for(let i=0;i<3;i++){
+          const o=ctx.createOscillator(),g=ctx.createGain();
+          o.frequency.value=880;g.gain.value=.15;o.connect(g);g.connect(ctx.destination);
+          o.start(ctx.currentTime+i*.3);o.stop(ctx.currentTime+i*.3+.16);
+        }
+        setTimeout(()=>ctx.close().catch(()=>{}),1500);
+      } catch(_) {}
+    }else if(vaultPageTitle!==null){
+      document.title=vaultPageTitle;vaultPageTitle=null;
+    }
+  }
+
+  function handleVaultQuestion(text) {
+    const open=getElements('h1,h2,h3,h4').some(h=>VAULT_HEADING.test(textOf(h)));
+    if(!open){
+      if(vault){note('Vault question: dialog closed');vault=null;vaultAlert(false);}
+      return false;
+    }
+    choiceTracking=null;answeredModalKey=null;
+    phase='Vault question · reading options';
+    const modal=findDialog(VAULT_HEADING,'vault');
+    const options=verifiedNativeRouteButtons(modal);
+    if(options.length!==2)return true;
+    const question=Array.from(modal.querySelectorAll('p')).map(textOf).filter(Boolean)[0]||'';
+    const titles=options.map(o=>o.title);
+    const key=`${partyId}:${sectionKey(text)}:vault:${lower(question+'|'+titles.join('|'))}`;
+    if(!vault || vault.key!==key){
+      vaultAlert(false);
+      vault={key,since:now(),tries:0,counted:false,asked:false};
+      note(`Vault question: "${short(question,300)}" · options: ${options.map(o=>short(textOf(o.target),160)).join(' / ')}`);
+    }
+    if(now()-vault.since<MODAL_SETTLE_MS)return true;
+    const all=[question,...titles].join(' ');
+    const known=VAULT_ANSWERS.find(a=>a.is(all) && titles.filter(t=>a.pick.test(t)).length===1);
+    if(!known){
+      phase='Vault question · unknown, YOUR VOTE needed';
+      if(!vault.asked){vault.asked=true;vaultAlert(true);note('Vault question: no known answer, please vote yourself');}
+      return true;
+    }
+    // A tied vote is repeated with the counters back at 0: vote again then, never otherwise.
+    const votes=options.reduce((n,o)=>n+Number((textOf(o.target).match(/(\d+)\s+votes?/i)||[])[1]||0),0);
+    if(vault.tries && votes>0)vault.counted=true;
+    if(vault.tries && !(vault.counted && votes===0)){phase=`Vault question · voted ${known.name}`;return true;}
+    const pick=options.find(o=>known.pick.test(o.title));
+    if(actionOnce(pick.target,`Vault question: ${pick.title}`,`${key}:${vault.tries}`,500)){
+      vault.tries++;vault.counted=false;
+      phase=`Vault question · voted ${known.name}`;
+    }
+    return true;
+  }
+
   const MODAL_DEFINITIONS = [
     {type:'vote', pattern:/^which passage will you take\??$/i},
+    {type:'vault',pattern:VAULT_HEADING},
     {type:'power',pattern:/^a stronger resolve$/i},
     {type:'loot', pattern:/^the spoils of battle$/i}
   ];
@@ -898,6 +970,7 @@
         (known>=2 && routeCandidates(root).length>=2) ||
         (known>=2 && voteCounters>=2) || (known>=2 && headings.length>=2);
     }
+    if(type==='vault')return verifiedNativeRouteButtons(root).length===2;
     if(type==='power')return choiceCount(['Sharpened Instinct','Deep Reserves','Steadfast'])>=2;
     if(type==='loot')return /\bchoose rare drops\b|\broll need\b|\broll greed\b/i.test(t) ||
       !!buttonNamed('Need',root) || !!buttonNamed('Greed',root);
@@ -4872,6 +4945,7 @@ const patient=healingTargets[0];
   function activePhase(text) {
     if(isTerminal(text)) return 'Finished';
     if(/which passage will you take/i.test(text)) return 'Route voting';
+    if(/decipher the vault entrance/i.test(text)) return 'Vault question';
     if(/a stronger resolve/i.test(text)) return 'Temporary power';
     if(sharedLootButton())return 'Battle loot · shared rewards';
     if(/the spoils of battle/i.test(text)) return 'Battle loot';
@@ -4893,6 +4967,7 @@ const patient=healingTargets[0];
     // The updated shared-reward confirmation is an independent native choice
     // within THIS engine (not an external companion script).
     if(handleSharedLootChoice(text))return;
+    if(handleVaultQuestion(text))return;
     // Re-evaluate the LIVE modal DOM on every tick. Body text is deliberately
     // not an authority for the active phase; a completed dialog's title may
     // remain in background content or in the last battle/loot log.
@@ -5075,7 +5150,7 @@ const patient=healingTargets[0];
     // decides whether a timed choice is actually open.
     if(activeChoiceModal() || phase==='Travelling')return;
     if(getElements('dialog[open],[role="dialog"]').some(el=>
-      /which passage will you take|a stronger resolve|the spoils of battle/i.test(textOf(el))))return;
+      /which passage will you take|decipher the vault entrance|a stronger resolve|the spoils of battle/i.test(textOf(el))))return;
     if(pendingAttack && !pendingAttack.confirmed && t-pendingAttack.at<15000)return;
     if(sessionStorage.getItem(startKey(partyId))!=='1' ||
       sessionStorage.getItem(`${NS}:ended:${partyId}`)==='1')return;
