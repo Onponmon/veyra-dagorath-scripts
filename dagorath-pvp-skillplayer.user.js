@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Dagorath-PvP-SkillPlayer
 // @namespace    http://tampermonkey.net/
-// @version      4.1.10.3
+// @version      4.1.10.4
 // @updateURL    https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-pvp-skillplayer.user.js
 // @downloadURL  https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-pvp-skillplayer.user.js
 // @description  v4.0: no builds needed for every class (Archer, Assassin, Hunter, Berserker, Paladin, Warrior, Saint, Inquisitor, Cleric, Grand Mage, Magic Knight, Mage) - every move auto-planned from skill numbers, crit stats and learned damage (guaranteed kills, fewest turns to kill, Party area damage). v3.2: Auto Solo off by default, shared-storage-safe history. Grand Mage Solo decisions (Classic, Hybrid, Adaptive), local battle history and damage learning. Includes hit cards, base classes, Party and Auto Solo coordination.
@@ -24,11 +24,12 @@
 // @noframes
 // @run-at       document-idle
 // ==/UserScript==
-// Patched copy (Onponmon), based on Dagorath-PvP-SkillPlayer 4.1.10. Our changes are marked "4.1.10.1", "4.1.10.2" and "4.1.10.3":
+// Patched copy (Onponmon), based on Dagorath-PvP-SkillPlayer 4.1.10. Our changes are marked "4.1.10.1", "4.1.10.2", "4.1.10.3" and "4.1.10.4":
 //   4.1.10.1 (2026-12-28), phones only: the panel sits above the Mobile Interface's bottom bar and under the game's menus
 //   and dialogs; folded, it is one small row (on/off + tokens, solo loop button). Computers: exactly as in 4.1.10.
 //   4.1.10.2 (2026-12-29), phones only: the folded button says what it is ("Skill Player ▴ / Plays your turns" instead of
 //   "ON · 🪙 13 ▴"); the "Hit taken" / "Last hit" cards are one line under each fighter; the page ends above the folded panel.
+//   4.1.10.4 (2026-12-30), phones only: the folded panel is as wide as its buttons in Safari too (the left one was cut off).
 //   4.1.10.3 (2026-12-30): on a computer, drag the panel by its title; the place is remembered. "⇥" (computers and phones) tucks
 //   it into a tab at the side of the screen; press the tab to get it back, drag it up, down or to the other side.
 //   PvP match: "Copy log" on the game's Battle Logs card.
@@ -4360,7 +4361,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
 #${UI}Panel.sp.sp-mini #${UI}LoopStat{width:0;min-width:100%;padding:0 4px;margin:4px 0 2px!important}
 #${UI}Panel.sp.sp-mini #${UI}LoopStat:empty{display:none}
 #${UI}Panel.sp.sp-mini #${UI}Notice{width:0;min-width:100%;margin-top:4px;max-height:60px;overflow:auto}
-#${UI}Panel.sp .sp-mini-row button.sp-tuckbtn{flex:0 0 40px;padding:0!important;font-size:16px!important}
+#${UI}Panel.sp .sp-mini-row button.sp-tuckbtn{flex:none;width:40px!important;padding:0!important;font-size:16px!important}
 }
 /* 4.1.10.3: dragging, and the side tab */
 #${UI}Panel.sp .sp-title{user-select:none;-webkit-user-select:none}
