@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Dagorath - Dragon Realm Expedition Auto (after manual start)
 // @namespace    urn:dagorath:dragon-expedition-auto
-// @version      0.1.56.1
+// @version      0.1.56.3
 // @updateURL    https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-expedition-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-expedition-auto.user.js
 // @description  v0.1.56 - Guard on self Silence or a skill-blocking Interrupt. Yellow tile forecasts allow End turn after movement is resolved.
@@ -71,6 +71,11 @@
   window.__dagExpeditionAutoV0154 = true;
   window.__dagExpeditionAutoV0155 = true;
   window.__dagExpeditionAutoV0156 = true;
+  // 0.1.56.3 (2026-12-31, Veyra userscripts copy): route vote "Raid the Storehouse" always wins (ROUTE_ALWAYS).
+  // 0.1.56.2 (2026-12-30, Veyra userscripts copy): clear the map first. While ordinary enemies are alive and can be
+  // reached, a boss, Ward-Keeper, Raider Captain or barricade is not the objective: targets, skills and movement go to
+  // the ordinary enemies (Archer, Healer, Mage, Assassin, Warrior, Tank), ranged classes stay off the tiles next to the
+  // boss, and the objective is only hit when nothing else is in range. Under 5 minutes of run time: objective first.
   // 0.1.56.1 (2026-12-30, Veyra userscripts copy, not Dagorath): the vault question ("Decipher the vault
   // entrance") is recognised. A known question is answered once (VAULT_ANSWERS); any other one is left to the
   // player: sound, "VAULT QUESTION" in the tab title, question and options in the log. Before, it timed out.
@@ -254,7 +259,7 @@
   // adjacent enemies, moving before attacking to create/improve a cluster.
   // With exactly one adjacent enemy, use ready Armor Break (subject to a
   // temporary safety cooldown after two unconfirmed requests), else Cleave.
-  const VERSION = '0.1.56.1';
+  const VERSION = '0.1.56.3';
   const NS = 'dag-exp-auto-v01';
   const LEASE_KEY = 'dagorath_dungeon_mutation_owner_v422';
   const GLOBAL_OWNER = 'dagorath_global_attack_owner';
@@ -1326,6 +1331,9 @@ title:short(textOf(root),250),cards,
       JSON.stringify(lastVoteProbe));}catch(_){}
   }
 
+  // Rooms to take whenever offered, before the class order below (0.1.56.3, owner's choice).
+  const ROUTE_ALWAYS = [/\braid\b.*\bstorehouse\b/i];
+
   function chooseRoute(text) {
     if (!/which passage will you take\?/i.test(text)) return false;
     phase='Route voting';
@@ -1347,6 +1355,11 @@ title:short(textOf(root),250),cards,
     if(candidates.length<2){
       phase=`Route voting · ${candidates.length} safe card(s) detected, need two`;
       return false;
+    }
+    for(const always of ROUTE_ALWAYS){
+      const wanted=candidates.filter(c=>always.test(c.title));
+      if(wanted.length===1)
+        return actionOnce(wanted[0].target,`Route vote: ${wanted[0].title} (always)`,`${key}:always`,500);
     }
     for(const name of options){
       const verified=candidates.find(c=>c.title===name);
@@ -2031,11 +2044,76 @@ let selfSource=self?'game-player-marker':null;
         note('Player missing from verified board · waiting for revival or player marker restoration; no combat or stall reload');
       }
     }
-    return {...grid,info,self,selfSource,enemies:info.filter(c=>c.team==='enemy'),
+    const state={...grid,info,self,selfSource,enemies:info.filter(c=>c.team==='enemy'),
       allies:info.filter(c=>c.team==='ally')};
+    markClearFirst(state);
+    return state;
   }
 
   const dist=(a,b)=>Math.abs(a.row-b.row)+Math.abs(a.col-b.col);
+
+  // ---- Clear first (0.1.56.2) ----
+  // gridState() sets grid.clearFirst; barricadeObjective() and specialBossObjective() then report no objective, so the
+  // ordinary combat rules run. movementGrid() gives those rules a board without the objective, which stays in
+  // .threats as something to keep away from.
+  const CLEAR_FIRST_MIN_SECONDS = 300;
+  const CLEAR_FIRST_ORDER = ['Archer','Healer','Mage','Assassin','Warrior','Tank'];
+  let clearingNow = false;
+  let clearFirstNoted = '';
+
+  function isObjectiveCell(c) {
+    return !!c && (isBarricadeCell(c) || normalFinalChampionCell(c) || c.missionBoss===true);
+  }
+
+  function clearingFoes(grid) {
+    return (grid?.enemies||[]).filter(c=>!isObjectiveCell(c) &&
+      (!Number.isFinite(c.hp) || c.hp>0) && !/\bobstacle\b/i.test(c.text) &&
+      (c.el?.matches?.('.unit') || !!c.el?.querySelector?.('.unit:not(.dead):not(.objective-neutral)')));
+  }
+
+  function runSecondsLeft() {
+    const clock=document.getElementById('battleRunClock');
+    const m=clock && !clock.hidden && String(clock.textContent||'').match(/(\d+):(\d{2})/);
+    return m ? Number(m[1])*60+Number(m[2]) : null;
+  }
+
+  function markClearFirst(grid) {
+    grid.clearFirst=false;clearingNow=false;
+    if(!grid.self || !grid.enemies.length || isClownMode())return;
+    const named=grid.enemies.filter(c=>CAPTAIN_UNIT_MARKER.test(c.text) || WARD_UNIT_MARKER.test(c.text) ||
+      FINAL_CHAMPION_MARKER.test(c.text));
+    if(named.length){
+      const text=gameText();
+      const captain=CAPTAIN_MISSION_MARKER.test(text),ward=WARD_MISSION_MARKER.test(text),final=normalFinalSection(text);
+      for(const c of named)c.missionBoss=captain && CAPTAIN_UNIT_MARKER.test(c.text) ||
+        ward && WARD_UNIT_MARKER.test(c.text) || final && FINAL_CHAMPION_MARKER.test(c.text);
+    }
+    if(!grid.enemies.some(isObjectiveCell))return;
+    const left=runSecondsLeft();
+    if(left!==null && left<CLEAR_FIRST_MIN_SECONDS)return;
+    // No currentClass() here: it reads the grid itself.
+    const role=(grid.self.text.match(/\b(Mage|Tank|Warrior|Archer|Healer|Assassin)\b/i)||[])[1]||rememberedClass||'';
+    const range=RANGED_CLASSES.has(role.charAt(0).toUpperCase()+role.slice(1).toLowerCase())?3:1;
+    grid.clearFirst=clearingNow=clearingFoes(grid).some(e=>Number.isFinite(pathToAttackRange(grid,grid.self,e,range)));
+  }
+
+  function movementGrid(grid) {
+    if(!grid?.clearFirst || grid.threats)return grid;
+    return {...grid,enemies:clearingFoes(grid),threats:grid.enemies.filter(c=>!isBarricadeCell(c))};
+  }
+
+  // Only on the board pickMove() makes for ranged classes (offBoss).
+  function besideBoss(grid,cell) {
+    return !!grid?.offBoss && !!grid.threats?.some(e=>isObjectiveCell(e) && dist(cell,e)===1);
+  }
+
+  function noteClearFirst(grid) {
+    const state=`${rememberedSection}:${grid.clearFirst}`;
+    if(state===clearFirstNoted || !grid.clearFirst && !clearFirstNoted.endsWith('true'))return;
+    clearFirstNoted=state;
+    note(grid.clearFirst ? `Clear first: ${clearingFoes(grid).length} ordinary enemies before the objective` :
+      'Clear first: over, objective next');
+  }
 
   function captainObjective(grid,text) {
     const mission=CAPTAIN_MISSION_MARKER.test(String(text||''));
@@ -2069,7 +2147,7 @@ let selfSource=self?'game-player-marker':null;
 
   function barricadeObjective(grid) {
     const targets=(grid?.enemies||[]).filter(isBarricadeCell);
-    if(!grid?.self || !targets.length)return {type:'reinforced-barricades',active:false,targets:[]};
+    if(!grid?.self || grid.clearFirst || !targets.length)return {type:'reinforced-barricades',active:false,targets:[]};
     const range=RANGED_CLASSES.has(currentClass())?3:1;
     // Nearest REACHABLE objective, not the last mob struck or the largest pack.
     const ranked=[...targets].sort((a,b)=>{
@@ -2101,6 +2179,7 @@ let selfSource=self?'game-player-marker':null;
   }
 
   function specialBossObjective(grid,text) {
+    if(grid?.clearFirst)return null;
     // Any CURRENT 2x2 boss is an objective even if the game changes its name
     // or encounters it before the final section. Named conventional units
     // retain their v0.1.51 final-section restriction.
@@ -2125,6 +2204,7 @@ let selfSource=self?'game-player-marker':null;
   }
 
   function combatObjective(grid,text) {
+    if(grid?.clearFirst)return {type:'clear-first',active:true,foes:clearingFoes(grid).length};
     return barricadeObjective(grid).active ? barricadeObjective(grid) :
       specialBossObjective(grid,text) || eggCartObjective(grid,text);
   }
@@ -2404,6 +2484,7 @@ let selfSource=self?'game-player-marker':null;
   }
 
   function archerSpecialScore(state,skill,cell) {
+    if(state?.clearFirst && isObjectiveCell(cell))return 0;
     if(!cell || cell.team!=='enemy' || !Number.isInteger(cell.row) ||
        !Number.isInteger(cell.col) || (Number.isFinite(cell.hp)&&cell.hp<=0) ||
        isBarricadeCell(cell))return 0;
@@ -2478,6 +2559,12 @@ let selfSource=self?'game-player-marker':null;
       const objectiveSkills=opts.filter(o=>ATTACK_SKILLS.has(o.name) &&
         targetOptions(state,o.name).some(isBarricadeCell));
       if(objectiveSkills.length)opts=objectiveSkills;
+    }
+    // Clear first: a card that reaches an ordinary enemy beats one that only reaches the objective.
+    if(state?.clearFirst){
+      const reach=o=>targetOptions(state,o.name).some(c=>c.team==='enemy' && !isObjectiveCell(c));
+      if(opts.some(o=>ATTACK_SKILLS.has(o.name) && reach(o)))
+        opts=opts.filter(o=>!ATTACK_SKILLS.has(o.name) || reach(o));
     }
     if(role==='Mage'){
       const cart=eggCartObjective(state,text);
@@ -2616,6 +2703,13 @@ let selfSource=self?'game-player-marker':null;
     return idx<0?ENEMY_ROLE_ORDER.length:idx;
   }
 
+  // Order for choosing a target or a direction. enemyRank() also names roles, so it keeps its own order.
+  function targetRank(cell) {
+    if(!clearingNow)return enemyRank(cell);
+    const at=CLEAR_FIRST_ORDER.indexOf(ENEMY_ROLE_ORDER[enemyRank(cell)]);
+    return at<0?CLEAR_FIRST_ORDER.length:at;
+  }
+
   // A nearly defeated enemy can be disabled permanently by one further hit.
   // Only a verified, living normal enemy with an explicit HP fraction qualifies.
   // Keep mandatory objectives and invulnerable boss mechanics outside this rule.
@@ -2629,7 +2723,7 @@ let selfSource=self?'game-player-marker':null;
     const af=isFinisherEnemy(a), bf=isFinisherEnemy(b);
     if(af!==bf)return af?-1:1;
     // Between two nearly dead enemies, finish the one closest to zero first.
-    return af ? a.hp-b.hp || enemyRank(a)-enemyRank(b) : 0;
+    return af ? a.hp-b.hp || targetRank(a)-targetRank(b) : 0;
   }
 
   function finishingTargetsForSkill(state,skill){
@@ -2745,6 +2839,11 @@ let selfSource=self?'game-player-marker':null;
         (normalFinalChampionCell(c) && normalFinalChampionTargetable(c,skill)));
       if(outlined.length)possible=outlined;
     }
+    const foesOnly=list=>{
+      const foes=grid.clearFirst&&!support?list.filter(c=>!isObjectiveCell(c)):[];
+      return foes.length?foes:list;
+    };
+    if(skill==='Execute')possible=foesOnly(possible);
     if(skill==='Execute' && possible.some(e=>e.hp!==null && e.hp<.3))
       possible=possible.filter(e=>e.hp!==null && e.hp<.3);
     // The script may estimate range BEFORE skill selection to decide which
@@ -2752,6 +2851,7 @@ let selfSource=self?'game-player-marker':null;
     // a game-provided target marker; distance and role are not enough.
     const skillIsSelected=selectedSkillName(gameText())===skill;
     if(skillIsSelected)possible=possible.filter(c=>explicitGameTarget(c,skill));
+    possible=foesOnly(possible);
     if(support){
       if(skill==='Mend'){
         possible=possible.filter(c=>Number.isFinite(c.hp) && c.hp<MEND_THRESHOLD);
@@ -2814,7 +2914,7 @@ let selfSource=self?'game-player-marker':null;
           if(a===committed && b!==committed)return -1;
           if(b===committed && a!==committed)return 1;
         }
-        return enemyRank(a)-enemyRank(b) || (a.hp??1)-(b.hp??1) ||
+        return targetRank(a)-targetRank(b) || (a.hp??1)-(b.hp??1) ||
           dist(a,grid.self)-dist(b,grid.self) || a.i-b.i;
       });
       if(currentClass()==='Archer' && (skill==='Mark Prey'||skill==='Pinning Arrow')){
@@ -3169,6 +3269,7 @@ const matching=lower(textOf(root)).includes(lower(current.name));
     // Never move to an ordinary empty or occupied tile.
     return grid.info.filter(c=>{
       if(c.el===grid.self.el || dist(c,grid.self)>2 || !validRect(c.el))return false;
+      if(besideBoss(grid,c))return false;
       if(c.lethal)return false; // Explicit game lethal-warning, all expedition modes.
       if(c.forecast)return false; // Never step into a confirmed incoming strike forecast.
       // A legal move tile is empty. Even a stale/stray '.move-target'
@@ -3301,6 +3402,7 @@ const matching=lower(textOf(root)).includes(lower(current.name));
   // hypothetical target, and preserve explicit escort mission priorities.
   function pickBlockedShotMove(grid,preferredTargets=null){
     if(!grid?.self)return null;
+    if(!preferredTargets)grid=movementGrid(grid);
     const role=currentClass()||'Mage';
     const range=RANGED_CLASSES.has(role)?3:1;
     const targets=Array.isArray(preferredTargets)?preferredTargets:
@@ -3311,7 +3413,7 @@ const matching=lower(textOf(root)).includes(lower(current.name));
     if(!targets.length)return null;
     const legal=getMoveTiles(grid);
     if(!legal.length)return null;
-    const exposed=at=>grid.enemies.filter(e=>dist(at,e)===1 &&
+    const exposed=at=>(grid.threats||grid.enemies).filter(e=>dist(at,e)===1 &&
       !(isClownMode()&&clownBossCell(e))).length;
     const threatsHere=exposed(grid.self);
     const ranged=RANGED_CLASSES.has(role);
@@ -3469,7 +3571,7 @@ const matching=lower(textOf(root)).includes(lower(current.name));
         rememberArcherSpecial(pendingAttack,section);
       if(currentClass()==='Warrior' && !isClownMode() &&
          ATTACK_SKILLS.has(pendingAttack.skill) &&
-         pendingAttack.target?.signature &&
+         pendingAttack.target?.signature && !pendingAttack.target.objective &&
          !specialBossObjective(gridState(),text)?.active &&
          !barricadeObjective(gridState()).active){
         warriorEngagement={party:partyId,section,at:now(),
@@ -3523,7 +3625,7 @@ const matching=lower(textOf(root)).includes(lower(current.name));
     const isBarrier=isBarricadeCell(cell);
     const actor=isBarrier?gridState()?.self:null;
     const record={round:key,skill,target:{row:cell.row,col:cell.col,
-      signature:warriorEnemySignature(cell),barricade:isBarrier,
+      signature:warriorEnemySignature(cell),barricade:isBarrier,objective:isObjectiveCell(cell),
       section:rememberedSection},
       ...(actor?{from:{row:actor.row,col:actor.col}}:{}),
       at:now(),confirmed:false};
@@ -3670,7 +3772,7 @@ const suggested = canMove ? pickMove(grid) : null;
     for (let qi=0;qi<queue.length;qi++) {
       const {cell,steps}=queue[qi];
       for (const next of adjacentCells(grid,cell)) {
-        if (seen.has(next.i) || !pathWalkable(next)) continue;
+        if (seen.has(next.i) || !pathWalkable(next) || besideBoss(grid,next)) continue;
         if (dist(next,enemy)<=range) return steps+1;
         seen.add(next.i);
         queue.push({cell:next,steps:steps+1});
@@ -3832,6 +3934,7 @@ const suggested = canMove ? pickMove(grid) : null;
   }
 
   function warriorCommittedTarget(grid){
+    grid=movementGrid(grid);
     const focus=warriorEngagement;
     if(!grid?.self || !focus || isClownMode() || currentClass()!=='Warrior' ||
        focus.party!==partyId || focus.section!==rememberedSection ||
@@ -3869,6 +3972,7 @@ const suggested = canMove ? pickMove(grid) : null;
   }
 
   function pickFocusEnemy(grid,role) {
+    grid=movementGrid(grid);
     if(!grid?.self || !grid.enemies.length)return null;
     const barricade=barricadeObjective(grid);
     if(barricade.active)return barricade.target;
@@ -3898,11 +4002,11 @@ const suggested = canMove ? pickMove(grid) : null;
     return pool.sort((a,b)=>{
       const sa=Number.isFinite(a.steps)?a.steps:dist(grid.self,a.enemy)+3;
       const sb=Number.isFinite(b.steps)?b.steps:dist(grid.self,b.enemy)+3;
-      if(inRange.length)return enemyRank(a.enemy)-enemyRank(b.enemy) ||
+      if(inRange.length)return targetRank(a.enemy)-targetRank(b.enemy) ||
         (a.enemy.hp??1)-(b.enemy.hp??1) || a.enemy.i-b.enemy.i;
-      const wa=sa+enemyRank(a.enemy)*.7;
-      const wb=sb+enemyRank(b.enemy)*.7;
-      return wa-wb || sa-sb || enemyRank(a.enemy)-enemyRank(b.enemy) ||
+      const wa=sa+targetRank(a.enemy)*.7;
+      const wb=sb+targetRank(b.enemy)*.7;
+      return wa-wb || sa-sb || targetRank(a.enemy)-targetRank(b.enemy) ||
         (a.enemy.hp??1)-(b.enemy.hp??1) || a.enemy.i-b.enemy.i;
     })[0]?.enemy||null;
   }
@@ -3928,11 +4032,12 @@ const suggested = canMove ? pickMove(grid) : null;
   // 2/3/4-target Cleave, or improve a 2-target position to 3/4. Never invent
   // a tile: callers supply only the game's live .move-target cells.
   function pickWarriorImmediateClusterMove(grid,moves,afterAttack=false){
+    grid=movementGrid(grid);
     if(!grid?.self || !moves?.length)return null;
     const here=warriorAdjacentCount(grid,grid.self);
     const adjacentFocus=warriorCommittedTarget(grid) ||
       [...grid.enemies].filter(e=>dist(e,grid.self)===1)
-        .sort((a,b)=>enemyRank(a)-enemyRank(b) || (a.hp??1)-(b.hp??1) || a.i-b.i)[0];
+        .sort((a,b)=>targetRank(a)-targetRank(b) || (a.hp??1)-(b.hp??1) || a.i-b.i)[0];
     const retainTarget=adjacentFocus && dist(grid.self,adjacentFocus)===1;
     const options=moves.map(tile=>({tile,adjacent:warriorAdjacentCount(grid,tile),
       safety:movementSafety(grid,tile,'Warrior'),
@@ -4059,7 +4164,7 @@ const suggested = canMove ? pickMove(grid) : null;
     // A four-cell Champion is one enemy, not four independent threats.
     const threatsAtDistance=steps=>{
       const seen=new Set();
-      return grid.enemies.filter(e=>{
+      return (grid.threats||grid.enemies).filter(e=>{
         if(dist(tile,e)!==steps)return false;
         if(!normalFinalChampionCell(e))return true;
         const key=e.bossKey;
@@ -4185,6 +4290,7 @@ const suggested = canMove ? pickMove(grid) : null;
   // EMPTY move tile is mandatory. Do not go to a red/amber tile, flank away
   // from an objective or push into a mob pack when HP is critically low.
   function pickTankPackMove(grid){
+    grid=movementGrid(grid);
     if(!grid?.self || isClownMode() || !grid.enemies?.length)return null;
     const hp=grid.self.hp;
     const maxAdjacent=Number.isFinite(hp) ? (hp<0.50?1:hp<0.75?2:4) : 2;
@@ -4235,6 +4341,14 @@ const suggested = canMove ? pickMove(grid) : null;
       return pickHealerSupportMove(grid,afterAttack);
     }
     if(!grid.enemies.length)return null;
+    if(grid.clearFirst && grid.offBoss===undefined){
+      // Ranged classes: tiles beside the boss only when nothing else leads to an ordinary enemy.
+      const board=movementGrid(grid);
+      const away=RANGED_CLASSES.has(currentClass()||'Mage')?pickMove({...board,offBoss:true},afterAttack,forcePursuit):null;
+      return away || (afterAttack && RANGED_CLASSES.has(currentClass()||'Mage') ? null :
+        pickMove({...board,offBoss:false},afterAttack,forcePursuit));
+    }
+    const threats=grid.threats||grid.enemies;
     const text=gameText();
     const boss=specialBossObjective(grid,text);
     if(boss?.active)return pickCaptainMove(grid,afterAttack,boss,forcePursuit);
@@ -4266,7 +4380,7 @@ const suggested = canMove ? pickMove(grid) : null;
     }
     const currentSteps=pathToAttackRange(grid,grid.self,focus,range);
     const currentlyInRange=grid.enemies.some(e=>dist(grid.self,e)<=range);
-    const threatNow=grid.enemies.filter(e=>dist(grid.self,e)===1).length;
+    const threatNow=threats.filter(e=>dist(grid.self,e)===1).length;
 
     // After using a skill, optional regrouping can close a large gap to the
     // party. This is intentionally not a pre-attack movement: a valid attack
@@ -4307,7 +4421,7 @@ const suggested = canMove ? pickMove(grid) : null;
         const options=moves.map(tile=>({tile,coverage:coverage(tile),
           score:score(tile),recent:recentlyVisited(tile),
           reverse:isImmediateReverse(grid,tile),
-          danger:grid.enemies.filter(e=>dist(tile,e)===1).length}))
+          danger:threats.filter(e=>dist(tile,e)===1).length}))
           .filter(o=>o.coverage>0 && (!ranged || o.danger<=Math.max(1,threatNow)));
         const fresh=options.filter(o=>!o.recent&&!o.reverse);
         const pool=fresh.length?fresh:options.filter(o=>!o.reverse);
@@ -4327,7 +4441,7 @@ const suggested = canMove ? pickMove(grid) : null;
       // non-revisited advancing tile; this avoids a 4,3 <-> 5,3 loop while
       // still allowing necessary detours around occupied tiles.
       const advancing=ranked.filter(item=>item.progress>0 &&
-        !(ranged && grid.enemies.filter(e=>dist(item.tile,e)===1).length>=2));
+        !(ranged && threats.filter(e=>dist(item.tile,e)===1).length>=2));
       const fresh=advancing.filter(item=>!item.recent);
       const pool=fresh.length?fresh:advancing.filter(item=>!item.reverse || item.progress>=2);
       pool.sort((a,b)=>b.progress-a.progress || b.safety-a.safety ||
@@ -4339,15 +4453,15 @@ const suggested = canMove ? pickMove(grid) : null;
       const alternatives=moves.map(tile=>{
         const all=grid.enemies.map(e=>({e,steps:pathToAttackRange(grid,tile,e,range)}))
           .filter(x=>Number.isFinite(x.steps));
-        const best=all.sort((a,b)=>a.steps+enemyRank(a.e)*.7-b.steps-enemyRank(b.e)*.7)[0];
+        const best=all.sort((a,b)=>a.steps+targetRank(a.e)*.7-b.steps-targetRank(b.e)*.7)[0];
         const base=grid.enemies.map(e=>({e,steps:pathToAttackRange(grid,grid.self,e,range)}))
           .filter(x=>Number.isFinite(x.steps))
-          .sort((a,b)=>a.steps+enemyRank(a.e)*.7-b.steps-enemyRank(b.e)*.7)[0];
+          .sort((a,b)=>a.steps+targetRank(a.e)*.7-b.steps-targetRank(b.e)*.7)[0];
         return {tile,steps:best?.steps??Infinity,
           progress:base?base.steps-(best?.steps??Infinity):0,
           inRange:best?.steps===0,reverse:isImmediateReverse(grid,tile),
           recent:recentlyVisited(tile),safety:movementSafety(grid,tile,role)};
-      }).filter(x=>Number.isFinite(x.steps) && (!ranged || grid.enemies.filter(e=>dist(x.tile,e)===1).length<2));
+      }).filter(x=>Number.isFinite(x.steps) && (!ranged || threats.filter(e=>dist(x.tile,e)===1).length<2));
       // If temporarily blocked by occupied cells, do not manufacture illegal
       // moves; the game offers the only authoritative move tiles.
       if(!alternatives.length)return null;
@@ -4379,7 +4493,7 @@ const suggested = canMove ? pickMove(grid) : null;
       !(ranged && item.protectedTargets<currentReach && threatNow===0));
     if(ranged && threatNow>0){
       const retreat=ranked.filter(item=>!item.reverse&&!item.recent &&
-        item.protectedTargets>0 && grid.enemies.filter(e=>dist(item.tile,e)===1).length<threatNow);
+        item.protectedTargets>0 && threats.filter(e=>dist(item.tile,e)===1).length<threatNow);
       if(retreat.length){
         retreat.sort((a,b)=>b.safety-a.safety || b.protectedTargets-a.protectedTargets ||
           a.steps-b.steps || a.tile.i-b.tile.i);
@@ -4413,6 +4527,7 @@ const suggested = canMove ? pickMove(grid) : null;
     if(currentClass()==='Healer' && woundedAllies(grid).length)
       return pickHealerSupportMove(grid,false);
     if(!grid.enemies.length)return null;
+    grid=movementGrid(grid);
     const boss=specialBossObjective(grid,gameText());
     // Never chase generic Healers/Mages when the live board contains the
     // mandatory Ward-Keeper or Raider Captain mission target.
@@ -4430,14 +4545,14 @@ const suggested = canMove ? pickMove(grid) : null;
       if(cluster)return cluster;
     }
     const range=RANGED_CLASSES.has(role)?3:1;
-    const threats=(at)=>grid.enemies.filter(e=>dist(at,e)===1).length;
+    const threats=(at)=>(grid.threats||grid.enemies).filter(e=>dist(at,e)===1).length;
     const objective=eggCartObjective(grid,gameText());
     // No target is confirmed attackable. A legal reposition may still save
     // the turn, particularly when all skill cards are disabled by the game.
     // Avoid adjacent threats, oscillation and cart abandonment.
     const evalPosition=at=>{
       const targets=grid.enemies.map(e=>({e,d:dist(at,e)})).sort((a,b)=>
-        enemyRank(a.e)-enemyRank(b.e)||a.d-b.d);
+        targetRank(a.e)-targetRank(b.e)||a.d-b.d);
       const best=targets[0];
       const reachable=grid.enemies.filter(e=>dist(at,e)<=range);
       const closeness=best?Math.min(9,best.d):9;
@@ -4577,6 +4692,7 @@ const suggested = canMove ? pickMove(grid) : null;
     const hasUsed=roundUsed(text);
     const key=combatRoundState(text,hasUsed);
     const seconds=timerSeconds(text);
+    noteClearFirst(grid);
     if(combatPace.round!==key){
       combatPace={round:key,seenAt:now(),remaining:seconds,lastAt:0,lastKind:null,clicks:0};
     }else combatPace.remaining=seconds;
@@ -4792,6 +4908,20 @@ const patient=healingTargets[0];
               return true;
             }
           }
+        }
+      }
+      // Clear first: only the objective is in reach, but one legal step brings an ordinary enemy into range. Step first,
+      // then attack that enemy. Without such a step the objective is hit for free and the move comes afterwards.
+      if(grid.clearFirst && canMove && !standingInHazard && (seconds===null || seconds>3) &&
+         !(currentClass()==='Healer' && woundedAllies(grid).length)){
+        const hitsFoe=skillOptions(text).some(o=>targetOptions(grid,o.name).some(c=>c.team==='enemy' && !isObjectiveCell(c)));
+        const step=hitsFoe?null:pickMove(grid,false,true);
+        const range=RANGED_CLASSES.has(currentClass()||'Mage')?3:1;
+        if(step && clearingFoes(grid).some(e=>dist(step,e)<=range) &&
+           actionOnce(step.actionEl||step.el,`Clear first: approach (${step.row},${step.col})`,`${key}:clear-first:${step.i}`,400)){
+          rememberMove(grid,step,key);
+          if(moveId){movedRoundKeys.add(moveId);if(movedRoundKeys.size>100)movedRoundKeys.clear();}
+          return true;
         }
       }
       // Tank: when no skill can currently hit, move toward an actual cluster
@@ -5479,7 +5609,7 @@ openingSettleMs:COMBAT_OPENING_SETTLE_MS,modalSettleMs:MODAL_SETTLE_MS},
       const objective=lastObjectiveState||{active:false};
       const clownGrid=isClownMode()?gridState():null;
       const clownLine=isClownMode()?`Clown survival: ${clownGrid?.info?.filter(c=>c.lethal).length??'?'} lethal tiles · player ${clownGrid?.self?.lethal?'ON RED TILE':clownGrid?.self?'safe':'unverified'} · movement ${clownGrid?.self?.lethal?'urgent escape':'safe approach when no target'}\n`:'';
-      const objectiveLine=objective.active && objective.type==='reinforced-barricades' ? `Reinforced Barricades: ${objective.targets?.length||0} live · priority for all classes` : objective.active && objective.type==='final-champion' ? `${objective.name}: verified ${objective.footprint?.length||1}-tile boss · focus at (${objective.position?.row},${objective.position?.col})` : objective.active && objective.type==='ward-keeper' ? `Ward-Keeper objective: at (${objective.position?.row},${objective.position?.col}) · defeat keeper and remaining guards to strip final-boss ward` : objective.active && objective.type==='raider-captain' ? `Captain objective: Vault Guardian at (${objective.position?.row},${objective.position?.col}) · prioritise boss until defeated` : objective.active ? `Egg Cart: ${objective.turns??'?'} / 5 turns · ${objective.hp??'?'} / ${objective.maxHp??'?'} HP · anchor ${objective.verifiedAnchor?`${objective.anchor.row},${objective.anchor.col}`:'unverified'}` : 'Normal battle';
+      const objectiveLine=objective.active && objective.type==='clear-first' ? `Clear first: ${objective.foes} ordinary enemies, objective last` : objective.active && objective.type==='reinforced-barricades' ? `Reinforced Barricades: ${objective.targets?.length||0} live · priority for all classes` : objective.active && objective.type==='final-champion' ? `${objective.name}: verified ${objective.footprint?.length||1}-tile boss · focus at (${objective.position?.row},${objective.position?.col})` : objective.active && objective.type==='ward-keeper' ? `Ward-Keeper objective: at (${objective.position?.row},${objective.position?.col}) · defeat keeper and remaining guards to strip final-boss ward` : objective.active && objective.type==='raider-captain' ? `Captain objective: Vault Guardian at (${objective.position?.row},${objective.position?.col}) · prioritise boss until defeated` : objective.active ? `Egg Cart: ${objective.turns??'?'} / 5 turns · ${objective.hp??'?'} / ${objective.maxHp??'?'} HP · anchor ${objective.verifiedAnchor?`${objective.anchor.row},${objective.anchor.col}`:'unverified'}` : 'Normal battle';
       const healerState=currentClass()==='Healer' && gridState()?.self ? healerHealingState(gridState(),gameText()) : null;
       const healLine=healerState ? `Healer: ${healerState.wounded.length} wounded under ${Math.round(MEND_THRESHOLD*100)}% HP · ${healerState.inRange.length} in Mend range · Mend ${healerState.mendReady?'ready':'on cooldown/unavailable'}` : '';
       const rescue=rescueSnapshot(gameText());
