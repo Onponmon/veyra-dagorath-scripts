@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Dagorath-PvP-SkillPlayer
 // @namespace    http://tampermonkey.net/
-// @version      4.1.10.2
+// @version      4.1.10.3
 // @updateURL    https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-pvp-skillplayer.user.js
 // @downloadURL  https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-pvp-skillplayer.user.js
 // @description  v4.0: no builds needed for every class (Archer, Assassin, Hunter, Berserker, Paladin, Warrior, Saint, Inquisitor, Cleric, Grand Mage, Magic Knight, Mage) - every move auto-planned from skill numbers, crit stats and learned damage (guaranteed kills, fewest turns to kill, Party area damage). v3.2: Auto Solo off by default, shared-storage-safe history. Grand Mage Solo decisions (Classic, Hybrid, Adaptive), local battle history and damage learning. Includes hit cards, base classes, Party and Auto Solo coordination.
@@ -24,11 +24,14 @@
 // @noframes
 // @run-at       document-idle
 // ==/UserScript==
-// Patched copy (Onponmon), based on Dagorath-PvP-SkillPlayer 4.1.10. Our changes are marked "4.1.10.1" and "4.1.10.2":
+// Patched copy (Onponmon), based on Dagorath-PvP-SkillPlayer 4.1.10. Our changes are marked "4.1.10.1", "4.1.10.2" and "4.1.10.3":
 //   4.1.10.1 (2026-12-28), phones only: the panel sits above the Mobile Interface's bottom bar and under the game's menus
 //   and dialogs; folded, it is one small row (on/off + tokens, solo loop button). Computers: exactly as in 4.1.10.
 //   4.1.10.2 (2026-12-29), phones only: the folded button says what it is ("Skill Player ▴ / Plays your turns" instead of
 //   "ON · 🪙 13 ▴"); the "Hit taken" / "Last hit" cards are one line under each fighter; the page ends above the folded panel.
+//   4.1.10.3 (2026-12-30): on a computer, drag the panel by its title; the place is remembered. "⇥" (computers and phones) tucks
+//   it into a tab at the side of the screen; press the tab to get it back, drag it up, down or to the other side.
+//   PvP match: "Copy log" on the game's Battle Logs card.
 // 4.1.9: solo loop by Onponmon ("Run solo matches": queues and plays solo matches until your solo tokens are at 0,
 //        then switches itself off; never refills tokens) + veyragame.com. 4.1.8: Seal -> Power Slash fix, enemy healing.
 
@@ -4346,7 +4349,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
 #${UI}Panel.sp{bottom:max(calc(var(--vmi-sheet-h,60px) + 6px),8px,env(safe-area-inset-bottom,0px))!important;z-index:9980!important;box-sizing:border-box!important;
   max-height:min(72vh,680px,calc(100vh - var(--vmi-sheet-h,60px) - 70px))!important;max-height:min(72dvh,680px,calc(100dvh - var(--vmi-sheet-h,60px) - 70px))!important}
 #${UI}Panel.sp .sp-title{min-height:30px}
-#${UI}Panel.sp.sp-mini{width:auto!important;max-width:min(272px,calc(100vw - 16px))!important;padding:4px!important;border-radius:12px!important;-webkit-text-size-adjust:100%}
+#${UI}Panel.sp.sp-mini{width:auto!important;max-width:min(300px,calc(100vw - 16px))!important;padding:4px!important;border-radius:12px!important;-webkit-text-size-adjust:100%}
 #${UI}Panel.sp .sp-mini-row{display:flex;gap:4px;justify-content:flex-end}
 #${UI}Panel.sp .sp-mini-row button{flex:1 0 auto;width:auto!important;height:44px;padding:0 11px!important;margin:0!important;border-radius:9px!important;font:700 12px/1 var(--font)!important;white-space:nowrap;touch-action:manipulation}
 #${UI}Panel.sp #${UI}Mini{display:flex;flex-direction:column;align-items:flex-start;justify-content:center;gap:4px}
@@ -4357,7 +4360,18 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
 #${UI}Panel.sp.sp-mini #${UI}LoopStat{width:0;min-width:100%;padding:0 4px;margin:4px 0 2px!important}
 #${UI}Panel.sp.sp-mini #${UI}LoopStat:empty{display:none}
 #${UI}Panel.sp.sp-mini #${UI}Notice{width:0;min-width:100%;margin-top:4px;max-height:60px;overflow:auto}
+#${UI}Panel.sp .sp-mini-row button.sp-tuckbtn{flex:0 0 40px;padding:0!important;font-size:16px!important}
 }
+/* 4.1.10.3: dragging, and the side tab */
+#${UI}Panel.sp .sp-title{user-select:none;-webkit-user-select:none}
+#${UI}Panel.sp.sp-drag .sp-title{touch-action:none;cursor:move!important}
+#${UI}Panel.sp .sp-title .sp-tuckbtn{flex:none;width:26px!important;height:22px;margin:0 0 0 4px!important;padding:0!important;font-size:13px!important;line-height:1!important;cursor:pointer}
+#${UI}Panel.sp.sp-tuck{width:auto!important;max-width:none!important;max-height:none!important;padding:0!important;overflow:visible!important;border-radius:10px 0 0 10px!important;box-sizing:border-box!important}
+#${UI}Panel.sp.sp-tuck.sp-left{border-radius:0 10px 10px 0!important}
+#${UI}Panel.sp.sp-tuck button{display:flex;align-items:center;justify-content:center;gap:6px;width:34px!important;min-height:132px;margin:0!important;padding:8px 0!important;border:0!important;border-radius:inherit!important;background:transparent!important;color:var(--text)!important;writing-mode:vertical-rl;white-space:nowrap;font:700 12px/1 var(--font)!important;cursor:pointer;touch-action:none;user-select:none;-webkit-user-select:none}
+#${UI}Panel.sp.sp-tuck small{font-size:10px;font-weight:600;color:var(--mute)}
+#${UI}Panel.sp.sp-tuck .sp-warn small{color:var(--accent)}
+#battleLogCard .sp-copylog{margin:0 auto 0 12px;flex:none;white-space:nowrap;min-height:32px;padding:4px 12px;border:1px solid rgba(148,163,184,.4);border-radius:999px;background:#16213a;color:#e5edf7;font:700 12px/1 Arial,sans-serif;cursor:pointer;touch-action:manipulation}
 `;
         (document.head || document.documentElement).appendChild(st);
     }
@@ -4378,7 +4392,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         btn.textContent = loopOn() ? '⏹ Stop' : '🔁 Run solo';
         btn.classList.toggle('sp-stop', loopOn());
         stat.dataset.mini = '1';                    // no explanation line while the loop is idle
-        row.append(open, btn);
+        row.append(open, btn, tuckButton());        // 4.1.10.3
         const note = document.createElement('div');
         note.id = UI + 'Notice';
         note.style.cssText = 'display:none; padding:4px 6px; border-radius:6px; background:#2a2440; color:#e6d8ff; font-size:10px;';
@@ -4387,6 +4401,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
     function drawMini() {
         const el = document.getElementById(UI + 'MiniState');
         miniRoom();
+        drawTab();                                  // 4.1.10.3
         if (!el) return;
         const on = isEnabled(), text = on ? 'Plays your turns' : 'Off: you play';
         if (el.textContent !== text) el.textContent = text;
@@ -4402,6 +4417,116 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         else document.documentElement.style.removeProperty('--vmi-float-h');
     }
     try { phoneMq.addEventListener('change', () => refreshPanelIfNeeded(true)); } catch {}
+
+    // ---- 4.1.10.3: move the panel, or tuck it into a tab at the side of the screen ----
+    var dragging = false;   // var: may be read while the script is still starting
+    const clampTo = (v, max) => Math.max(8, Math.min(v, Math.max(8, max)));
+    // Press and move: onMove(x, y) from the first 6px on; a press without moving stays a normal click.
+    function dragBy(handle, begin, onMove, onDone) {
+        handle.addEventListener('pointerdown', e => {
+            if (e.button > 0 || !e.isPrimary || e.target.closest('.sp-tuckbtn')) return;
+            const x0 = e.clientX, y0 = e.clientY, id = e.pointerId;
+            let from = null;
+            const move = ev => {
+                if (ev.pointerId !== id) return;
+                if (!from) {
+                    if (Math.hypot(ev.clientX - x0, ev.clientY - y0) < 6) return;
+                    from = begin(); if (!from) return stop();
+                    dragging = true;
+                }
+                ev.preventDefault();
+                onMove(from.x + ev.clientX - x0, from.y + ev.clientY - y0, ev);
+            };
+            const stop = ev => {
+                if (ev && ev.pointerId !== id) return;
+                removeEventListener('pointermove', move); removeEventListener('pointerup', stop); removeEventListener('pointercancel', stop);
+                if (!from) return;
+                dragging = false; from = null;
+                const eat = c => { c.stopPropagation(); c.preventDefault(); };      // the click that ends a drag is not a press
+                addEventListener('click', eat, true); setTimeout(() => removeEventListener('click', eat, true), 60);
+                onDone();
+            };
+            addEventListener('pointermove', move, { passive: false }); addEventListener('pointerup', stop); addEventListener('pointercancel', stop);
+        });
+    }
+    const setPlace = (el, css) => { for (const k of ['left', 'right', 'top', 'bottom']) if (k in css) el.style.setProperty(k, css[k], 'important'); };
+    // Computers: put the panel where it was left, always fully on the screen. Phones: the docked place of the style sheet.
+    function placePanel() {
+        const p = document.getElementById(UI + 'Panel');
+        if (!p || dragging) return;
+        if (p.classList.contains('sp-tuck')) return placeTab(p);
+        const pos = phoneMq.matches ? null : lsGet(UI + ':pos', null);
+        p.classList.toggle('sp-drag', !phoneMq.matches);
+        if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y)) return;
+        const r = p.getBoundingClientRect(), w = document.documentElement.clientWidth;
+        const left = clampTo(pos.x, w - r.width - 8) + 'px', top = clampTo(pos.y, innerHeight - r.height - 8) + 'px';
+        if (p.style.left !== left || p.style.top !== top) setPlace(p, { left, top, right: 'auto', bottom: 'auto' });
+    }
+    function placeTab(p) {
+        const at = lsGet(UI + ':tab', null) || {}, left = at.side === 'left', h = p.getBoundingClientRect().height;
+        const y = Number.isFinite(at.y) ? at.y : .68;                               // a share of the height: fits any window
+        const bar = phoneMq.matches ? parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--vmi-sheet-h')) || 60 : 0;
+        p.classList.toggle('sp-left', left);
+        setPlace(p, { left: left ? '0px' : 'auto', right: left ? 'auto' : '0px', bottom: 'auto', top: clampTo(y * innerHeight, innerHeight - bar - h - 8) + 'px' });
+    }
+    function tuckButton() {
+        const b = document.createElement('button');
+        b.type = 'button'; b.className = 'sp-tuckbtn'; b.textContent = '⇥';
+        b.title = 'Tuck into a tab at the side'; b.setAttribute('aria-label', b.title);
+        b.onclick = e => { e.stopPropagation(); lsSet(UI + ':tucked', true); refreshPanelIfNeeded(true); };
+        return b;
+    }
+    function buildTab(panel) {
+        panel.classList.add('sp-tuck');
+        const b = document.createElement('button');
+        b.type = 'button'; b.id = UI + 'Tab'; b.title = 'Open the Skill Player (drag to move the tab)';
+        const name = document.createElement('span'), state = document.createElement('small');
+        name.textContent = '⚔️ Skill Player'; state.id = UI + 'TabState';
+        b.append(name, state);
+        b.onclick = () => { lsSet(UI + ':tucked', false); refreshPanelIfNeeded(true); };
+        panel.appendChild(b);
+        dragBy(b, () => { const r = panel.getBoundingClientRect(); return { x: r.left, y: r.top }; }, (x, y, ev) => {
+            lsSet(UI + ':tab', { side: ev.clientX < innerWidth / 2 ? 'left' : 'right', y: Math.max(0, y) / innerHeight });
+            placeTab(panel);
+        }, () => placeTab(panel));
+        document.documentElement.appendChild(panel);
+        drawTab();
+        placeTab(panel);
+        miniRoom();
+    }
+    // The tab still says what is going on: on / off, the solo loop, or a warning to read.
+    function drawTab() {
+        const el = document.getElementById(UI + 'TabState');
+        if (!el) return;
+        const st = loopGet(), text = notice.text ? '⚠️ message' : loopOn() ? `loop ${st.won || 0}/${st.played || 0}` : isEnabled() ? 'on' : 'off';
+        if (el.textContent !== text) el.textContent = text;
+        el.parentElement.classList.toggle('sp-warn', !!notice.text || !isEnabled());
+    }
+    addEventListener('resize', () => placePanel());
+
+    // "Copy log" on the game's Battle Logs card: the match and every line on the page, with its time.
+    function addCopyLog() {
+        const head = document.querySelector('#battleLogCard > .card-h');
+        if (!head || head.querySelector('.sp-copylog')) return;
+        ensureSkin();
+        const b = document.createElement('button');
+        b.type = 'button'; b.className = 'sp-copylog'; b.textContent = '📋 Copy log';
+        b.onclick = async () => {
+            const T = (sel, r = document) => (r.querySelector(sel)?.textContent || '').replace(/\s+/g, ' ').trim();
+            const names = side => [...document.querySelectorAll(`#${side}Formation .uname`)].map(n => n.textContent.trim()).join(', ');
+            const lines = [...document.querySelectorAll('#logBox .logLine')].map(l => `${T('.logTime', l)}  ${T('.logText', l)}`.trim());
+            const text = [`Match #${new URLSearchParams(location.search).get('match_id') || '?'}: ${names('ally')} vs ${names('enemy')} - ${T('#matchStatusBadge')}`, ...lines].join('\n');
+            let ok = false;
+            try { await navigator.clipboard.writeText(text); ok = true; } catch {
+                const ta = document.createElement('textarea'); ta.value = text; ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;';
+                document.body.appendChild(ta); ta.select(); try { ok = document.execCommand('copy'); } catch {} ta.remove();
+            }
+            b.textContent = ok ? `✅ ${lines.length} lines copied` : 'Copying was blocked';
+            setTimeout(() => { b.textContent = '📋 Copy log'; }, 2500);
+        };
+        const badge = head.querySelector('.badge');
+        if (badge) badge.before(b); else head.append(b);
+    }
 
     function buildPanel(skills) {
         let panel = document.getElementById(UI + 'Panel');
@@ -4420,6 +4545,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
             box-shadow:0 10px 28px rgba(0,0,0,.55);
         `;
 
+        if (lsGet(UI + ':tucked', false) === true) return buildTab(panel);          // 4.1.10.3
         const title = document.createElement('div');
         title.style.cssText = 'display:flex; align-items:center; font-weight:700; font-size:13px; margin-bottom:6px; cursor:pointer;';
         title.className = 'sp-title';
@@ -4431,7 +4557,13 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         foldBtn.textContent = folded ? '▸' : '▾';
         foldBtn.style.cssText = 'padding:0 4px; color:#9aa0be;';
         title.title = folded ? 'Show the panel' : 'Fold the panel';
-        title.append(titleTxt, foldBtn);
+        title.append(titleTxt, foldBtn, tuckButton());                              // 4.1.10.3
+        dragBy(title, () => { if (phoneMq.matches) return null; const r = panel.getBoundingClientRect(); return { x: r.left, y: r.top }; }, (x, y) => {
+            const r = panel.getBoundingClientRect();
+            const at = { x: clampTo(x, document.documentElement.clientWidth - r.width - 8), y: clampTo(y, innerHeight - r.height - 8) };
+            lsSet(UI + ':pos', at);
+            setPlace(panel, { left: at.x + 'px', top: at.y + 'px', right: 'auto', bottom: 'auto' });
+        }, placePanel);
         title.onclick = () => { lsSet(UI + ':folded', !folded); refreshPanelIfNeeded(true); };
 
 
@@ -4613,6 +4745,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
             updateStatus();
             loopDraw();
             miniRoom();                             // 4.1.10.2: measured with the loop's line in it
+            placePanel();                           // 4.1.10.3
             return;
         }
         panel.appendChild(title);
@@ -4629,6 +4762,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
             drawNotice();
             updateStatus();
             loopDraw();
+            placePanel();                           // 4.1.10.3
             return;
         }
         {   // v4.0.2: just say what was detected - no tabs, no dropdown
@@ -4728,6 +4862,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
         updateStatus();
         smart.draw();
         loopDraw();
+        placePanel();                               // 4.1.10.3
     }
 
     // What the script sees right now, to paste in a bug report (no passwords or account data).
@@ -4795,6 +4930,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
     let lastTypeSig = '';
 
     function refreshPanelIfNeeded(force = false) {
+        if (dragging) return;                       // 4.1.10.3: not while it is being moved
         const skills = getSkills();
         const sig = skillSignature(skills);
         const panelEl = document.getElementById(UI + 'Panel');
@@ -5014,7 +5150,7 @@ function dagSkillPlayerMain(SCRIPT_VERSION) {
             if (v) { dagSaveCrit(v, 'background'); refreshPanelIfNeeded(true); }
         } catch {}
     })();
-    const safeRefresh = () => { try { refreshPanelIfNeeded(); } catch (e) { console.warn('[SkillPlayer] panel failed:', e); showBootError(e); } };
+    const safeRefresh = () => { try { refreshPanelIfNeeded(); placePanel(); addCopyLog(); } catch (e) { console.warn('[SkillPlayer] panel failed:', e); showBootError(e); } };
     setInterval(safeRefresh, 1000);
     setTimeout(safeRefresh, 800);
     // Only the Solo ladder is automatically queued. Party fights stay manual.
