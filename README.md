@@ -26,7 +26,7 @@ You need Tampermonkey (computer) or Stay (iPhone: Stay → + → install from li
 | --- | --- | --- | --- |
 | Dungeon | 5.1.4.5 | Computer | [dagorath-dungeon.user.js](https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-dungeon.user.js) |
 | PvP-SkillPlayer | 4.1.10.4 | Computer, iPhone | [dagorath-pvp-skillplayer.user.js](https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-pvp-skillplayer.user.js) |
-| Expedition Auto | 0.1.56.3 | Computer, iPhone | [dagorath-expedition-auto.user.js](https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-expedition-auto.user.js) |
+| Expedition Auto | 0.1.56.5 | Computer, iPhone | [dagorath-expedition-auto.user.js](https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-expedition-auto.user.js) |
 | UI | 5.2 | Computer | [dagorath-ui.user.js](https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-ui.user.js) |
 | Loot-Shadow | 5.2 | Computer | [dagorath-loot-shadow.user.js](https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-loot-shadow.user.js) |
 
@@ -61,7 +61,7 @@ You need Tampermonkey (computer) or Stay (iPhone: Stay → + → install from li
 - **All five:** they run on demonicscans.org and veyragame.com, with and without www. Updates come from this repo.
   Names are unchanged, so installing a copy replaces the original in Tampermonkey / Stay.
 - **UI:** 8 links written as `https://demonicscans.org/…` now point at the site you are on.
-- **Expedition Auto (0.1.56.3):** always votes "Raid the Storehouse" when offered. It clears the ordinary enemies before a boss or barricade (objective first again under
+- **Expedition Auto (0.1.56.5):** waits 5 seconds before a room vote and leaves a room you tapped yourself alone. It always votes "Raid the Storehouse" when offered. The Root Tunnels and The Broken Watchroad take turns, also from one run to the next. It clears the ordinary enemies before a boss or barricade (objective first again under
   5 minutes of run time). It also recognises the vault question ("Decipher the vault entrance"). It votes when it knows the
   answer; otherwise it beeps, marks the tab title and leaves the vote to you. Before, the question timed out.
 - **PvP-SkillPlayer (4.1.10.4):** drag the panel by its title on a computer, or tuck it into a tab at the side (⇥); "Copy log" on the battle log. On phones the panel sits above the bottom buttons and folds to one small row, and the

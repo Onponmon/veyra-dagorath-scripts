@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Dagorath - Dragon Realm Expedition Auto (after manual start)
 // @namespace    urn:dagorath:dragon-expedition-auto
-// @version      0.1.56.3
+// @version      0.1.56.5
 // @updateURL    https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-expedition-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-expedition-auto.user.js
 // @description  v0.1.56 - Guard on self Silence or a skill-blocking Interrupt. Yellow tile forecasts allow End turn after movement is resolved.
@@ -71,6 +71,10 @@
   window.__dagExpeditionAutoV0154 = true;
   window.__dagExpeditionAutoV0155 = true;
   window.__dagExpeditionAutoV0156 = true;
+  // 0.1.56.5 (2026-12-30, Veyra userscripts copy): room votes wait 5 seconds (time for a screenshot), at once when the
+  // timer is nearly out. A room the player taps is left alone. Stat upgrades and loot stay instant.
+  // 0.1.56.4 (2026-12-30, Veyra userscripts copy): The Root Tunnels / The Broken Watchroad take turns, one vote to the
+  // next, also across runs (alternateRoute). Before, a class always voted for the same one.
   // 0.1.56.3 (2026-12-31, Veyra userscripts copy): route vote "Raid the Storehouse" always wins (ROUTE_ALWAYS).
   // 0.1.56.2 (2026-12-30, Veyra userscripts copy): clear the map first. While ordinary enemies are alive and can be
   // reached, a boss, Ward-Keeper, Raider Captain or barricade is not the objective: targets, skills and movement go to
@@ -259,7 +263,7 @@
   // adjacent enemies, moving before attacking to create/improve a cluster.
   // With exactly one adjacent enemy, use ready Armor Break (subject to a
   // temporary safety cooldown after two unconfirmed requests), else Cleave.
-  const VERSION = '0.1.56.3';
+  const VERSION = '0.1.56.5';
   const NS = 'dag-exp-auto-v01';
   const LEASE_KEY = 'dagorath_dungeon_mutation_owner_v422';
   const GLOBAL_OWNER = 'dagorath_global_attack_owner';
@@ -285,6 +289,8 @@
   // countdown overrides the delays during the closing seconds of each turn.
   const COMBAT_OPENING_SETTLE_MS = 380;
   const MODAL_SETTLE_MS = 420;
+  const VOTE_PAUSE_MS = 5000; // room and vault votes only (0.1.56.5)
+  const VOTE_PAUSE_MIN_SECONDS = 6; // this little left on the vote timer: vote now
   const COMBAT_CRITICAL_SECONDS = 3;
   const COMBAT_URGENT_SECONDS = 5;
   const STOP_PATTERNS = /expedition (has fallen|time expired|was completed|completed|succeeded)|the expedition ran out of time|return to lodge|victory(?:!|\b)/i;
@@ -914,6 +920,22 @@
     }
   }
 
+  // The game keeps a hunter's latest vote, so voting after the player would overwrite their choice (0.1.56.5).
+  document.addEventListener('click',e=>{
+    if(!e.isTrusted || !e.target?.closest?.('.vote-option'))return;
+    if(vault){vault.byHand=true;vaultAlert(false);note('Vault question: you voted, left alone');}
+    else if(choiceTracking?.type==='vote' && answeredModalKey!==choiceTracking.key){
+      answeredModalKey=choiceTracking.key;choiceTracking.submittedAt=now();
+      note('Route vote: you voted, left alone');
+    }
+  },true);
+
+  function votePauseLeft(since, root) {
+    const s=(textOf(root).match(/(?:^|\s)(\d{1,2})\s*s(?:\b|$)/i)||[])[1];
+    if(s!==undefined && Number(s)<=VOTE_PAUSE_MIN_SECONDS)return 0;
+    return Math.max(0,VOTE_PAUSE_MS-(now()-since));
+  }
+
   function handleVaultQuestion(text) {
     const open=getElements('h1,h2,h3,h4').some(h=>VAULT_HEADING.test(textOf(h)));
     if(!open){
@@ -934,6 +956,7 @@
       note(`Vault question: "${short(question,300)}" · options: ${options.map(o=>short(textOf(o.target),160)).join(' / ')}`);
     }
     if(now()-vault.since<MODAL_SETTLE_MS)return true;
+    if(vault.byHand){phase='Vault question · you voted';return true;}
     const all=[question,...titles].join(' ');
     const known=VAULT_ANSWERS.find(a=>a.is(all) && titles.filter(t=>a.pick.test(t)).length===1);
     if(!known){
@@ -945,6 +968,8 @@
     const votes=options.reduce((n,o)=>n+Number((textOf(o.target).match(/(\d+)\s+votes?/i)||[])[1]||0),0);
     if(vault.tries && votes>0)vault.counted=true;
     if(vault.tries && !(vault.counted && votes===0)){phase=`Vault question · voted ${known.name}`;return true;}
+    const pause=votePauseLeft(vault.since,modal);
+    if(pause){phase=`Vault question · voting ${known.name} in ${Math.ceil(pause/1000)}s`;return true;}
     const pick=options.find(o=>known.pick.test(o.title));
     if(actionOnce(pick.target,`Vault question: ${pick.title}`,`${key}:${vault.tries}`,500)){
       vault.tries++;vault.counted=false;
@@ -1334,6 +1359,28 @@ title:short(textOf(root),250),cards,
   // Rooms to take whenever offered, before the class order below (0.1.56.3, owner's choice).
   const ROUTE_ALWAYS = [/\braid\b.*\bstorehouse\b/i];
 
+  // When exactly these two are offered, vote for the one not voted for last time (0.1.56.4, owner's choice: more
+  // variety in enemies and loot). Remembered in localStorage, so it carries over to the next run. The pick stays the
+  // same for the whole vote, also after a page reload or a tie.
+  const ROUTE_TURNS = ['The Root Tunnels','The Broken Watchroad'];
+  const ROUTE_TURN_KEY = `${NS}:route-turn`;
+  const ROUTE_TURN_SAME_VOTE_MS = 90000;
+  let routeTurn = null;
+
+  function alternateRoute(candidates, section, first) {
+    if(candidates.length!==2 || !ROUTE_TURNS.every(n=>candidates.some(c=>c.title===n)))return null;
+    try{routeTurn=safeJson(localStorage.getItem(ROUTE_TURN_KEY))||routeTurn;}catch(_){}
+    const last=ROUTE_TURNS.includes(routeTurn?.name)?routeTurn:null;
+    const sameVote=!!last && last.party===partyId &&
+      (last.section===section || Math.abs(Date.now()-last.at)<ROUTE_TURN_SAME_VOTE_MS);
+    const name=!last ? first : sameVote ? last.name : ROUTE_TURNS.find(n=>n!==last.name);
+    return {name,target:candidates.find(c=>c.title===name).target,voted(){
+      if(sameVote)return;
+      routeTurn={name,party:partyId,section,at:Date.now()};
+      try{localStorage.setItem(ROUTE_TURN_KEY,JSON.stringify(routeTurn));}catch(_){}
+    }};
+  }
+
   function chooseRoute(text) {
     if (!/which passage will you take\?/i.test(text)) return false;
     phase='Route voting';
@@ -1360,6 +1407,12 @@ title:short(textOf(root),250),cards,
       const wanted=candidates.filter(c=>always.test(c.title));
       if(wanted.length===1)
         return actionOnce(wanted[0].target,`Route vote: ${wanted[0].title} (always)`,`${key}:always`,500);
+    }
+    const turn=alternateRoute(candidates,sectionKey(text),options[0]);
+    if(turn){
+      if(!actionOnce(turn.target,`Route vote: ${turn.name} (taking turns)`,`${key}:turn`,500))return false;
+      turn.voted();
+      return true;
     }
     for(const name of options){
       const verified=candidates.find(c=>c.title===name);
@@ -5129,6 +5182,10 @@ const patient=healingTargets[0];
         phase=`${type} choice · settling live controls`;
         return;
       }
+      if(choice.verified && type==='vote'){
+        const pause=votePauseLeft(choiceTracking.since,choice.root);
+        if(pause){phase=`Route voting · voting in ${Math.ceil(pause/1000)}s`;return;}
+      }
       if(choice.verified && type==='loot' && confirmResolvedChoice(choice.root,choiceTracking))return;
       const acted=choice.verified && (type==='vote'?chooseRoute(text):type==='power'?choosePower(text):handleLoot(text));
       if(!choice.verified){
@@ -5153,7 +5210,7 @@ const patient=healingTargets[0];
         phase='Battle loot · automatic distribution (no action required)';
         return;
       }
-      if(now()-choiceTracking.since>1700 &&
+      if(now()-choiceTracking.since>1700+(type==='vote'?VOTE_PAUSE_MS:0) &&
          now()-lastChoiceFailureNote>(now()-choiceTracking.since>30000?15000:3000)){
         lastChoiceFailureNote=now();
         note(`Choice ${type}: visible dialog, but no verified clickable option. Retrying DOM scan.`);
