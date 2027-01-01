@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Dagorath - Dragon Realm Expedition Auto (after manual start)
 // @namespace    urn:dagorath:dragon-expedition-auto
-// @version      0.1.56.5
+// @version      0.1.56.7
 // @updateURL    https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-expedition-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/Onponmon/veyra-dagorath-scripts/main/dagorath-expedition-auto.user.js
 // @description  v0.1.56 - Guard on self Silence or a skill-blocking Interrupt. Yellow tile forecasts allow End turn after movement is resolved.
@@ -71,6 +71,13 @@
   window.__dagExpeditionAutoV0154 = true;
   window.__dagExpeditionAutoV0155 = true;
   window.__dagExpeditionAutoV0156 = true;
+  // 0.1.56.7 (2026-12-31, Veyra userscripts copy): bosses of 3x3 tiles are recognised (nativeBossFootprints), also two
+  // big bosses at once. Before, only 2x2 bosses were: in front of a 3x3 one Auto found no target and used Guard every
+  // round (owner's log: 25 minutes, two accounts).
+  // 0.1.56.6 (2026-12-30, Veyra userscripts copy): vault question "Three moons rose: gold first, silver second, copper
+  // last" is known: The Silver Plate (seen to be right by the owner).
+  // More loot (owner's choice): "Open the Ancient Vault" is always taken, only the storehouse comes first; Hunt the
+  // Raider Captain (crafting materials) before Rescue the Dragon Egg Cart (a rescue supply).
   // 0.1.56.5 (2026-12-30, Veyra userscripts copy): room votes wait 5 seconds (time for a screenshot), at once when the
   // timer is nearly out. A room the player taps is left alone. Stat upgrades and loot stay instant.
   // 0.1.56.4 (2026-12-30, Veyra userscripts copy): The Root Tunnels / The Broken Watchroad take turns, one vote to the
@@ -263,7 +270,7 @@
   // adjacent enemies, moving before attacking to create/improve a cluster.
   // With exactly one adjacent enemy, use ready Armor Break (subject to a
   // temporary safety cooldown after two unconfirmed requests), else Cleave.
-  const VERSION = '0.1.56.5';
+  const VERSION = '0.1.56.7';
   const NS = 'dag-exp-auto-v01';
   const LEASE_KEY = 'dagorath_dungeon_mutation_owner_v422';
   const GLOBAL_OWNER = 'dagorath_global_attack_owner';
@@ -896,7 +903,9 @@
   // `pick` must match exactly one of the two option titles.
   const VAULT_HEADING = /^decipher the vault entrance$/i;
   const VAULT_ANSWERS = [
-    {name:'six wings', is:t=>/\bwing/i.test(t) && /\b(?:four|4)\b/i.test(t), pick:/\b(?:six|6)\b/i}
+    {name:'six wings', is:t=>/\bwing/i.test(t) && /\b(?:four|4)\b/i.test(t), pick:/\b(?:six|6)\b/i},
+    // Only this order of the moons: with another one the plate in between would be another (0.1.56.6).
+    {name:'silver plate', is:t=>/gold first,?\s+silver second,?\s+copper last/i.test(t) && /between the others/i.test(t), pick:/\bsilver\b/i}
   ];
   let vault = null;
   let vaultPageTitle = null;
@@ -1357,7 +1366,8 @@ title:short(textOf(root),250),cards,
   }
 
   // Rooms to take whenever offered, before the class order below (0.1.56.3, owner's choice).
-  const ROUTE_ALWAYS = [/\braid\b.*\bstorehouse\b/i];
+  // In this order; the Ancient Vault since 0.1.56.6.
+  const ROUTE_ALWAYS = [/\braid\b.*\bstorehouse\b/i, /\bopen\b.*\bancient vault\b/i];
 
   // When exactly these two are offered, vote for the one not voted for last time (0.1.56.4, owner's choice: more
   // variety in enemies and loot). Remembered in localStorage, so it carries over to the next run. The pick stays the
@@ -1388,8 +1398,8 @@ title:short(textOf(root),250),cards,
     if(!modal){saveVoteProbe(null);recordChoiceSnapshot(null,'vote');phase='Route voting · choice cards not detected';return false;}
     const role=currentClass();
     const options = RANGED_CLASSES.has(role) ?
-      ['The Broken Watchroad','The Root Tunnels','The Guarded Lowroad','Break the Barricades','Hold the Beacons','Rescue the Dragon Egg Cart','Hunt the Raider Captain','The Scorched Crossing'] :
-      ['The Root Tunnels','The Broken Watchroad','The Guarded Lowroad','Break the Barricades','Hold the Beacons','Rescue the Dragon Egg Cart','Hunt the Raider Captain','The Scorched Crossing'];
+      ['The Broken Watchroad','The Root Tunnels','The Guarded Lowroad','Break the Barricades','Hold the Beacons','Hunt the Raider Captain','Rescue the Dragon Egg Cart','The Scorched Crossing'] :
+      ['The Root Tunnels','The Broken Watchroad','The Guarded Lowroad','Break the Barricades','Hold the Beacons','Hunt the Raider Captain','Rescue the Dragon Egg Cart','The Scorched Crossing'];
     const key=`${partyId}:${sectionKey(text)}:route`;
     const modalHeading=Array.from(modal.querySelectorAll('h1,h2,h3'))
       .some(el=>/which passage will you take\?/i.test(textOf(el)));
@@ -1964,13 +1974,52 @@ title:short(textOf(root),250),cards,
     const heading=Array.from(card.querySelectorAll?.('h2,h3,h4,strong,[class*="boss-name"],[class*="boss-title"]')||[])
       .map(el=>short(textOf(el),70)).find(t=>t.length>=3 && t.length<=70 &&
         !/^(?:hit|attack|target|hp|close|cancel)$/i.test(t));
-    return heading || raw.replace(/^HIT\s+/i,'').replace(/\s+(?:Mage|Tank|Warrior|Healer|Assassin|Archer)\b.*$/i,'').slice(0,70) || '2x2 Boss';
+    return heading || raw.replace(/^HIT\s+/i,'').replace(/\s+(?:Mage|Tank|Warrior|Healer|Assassin|Archer)\b.*$/i,'').slice(0,70) || 'Boss';
+  }
+
+  // ---- Bosses of 2x2 and 3x3 tiles (0.1.56.7) ----
+  // The game draws a large enemy as one button.unit.boss-unit on top of the board, with its place and size in the inline
+  // style (grid-row: 1 / span 3); a side is 2 or 3 tiles (footprint() in hunt.js). The tiles below are empty
+  // .cell.enemy-cell.boss-occupied. The egg cart is drawn the same way with .objective-neutral and is no target.
+  function nativeBossFootprints(board,cells){
+    const at=new Map(cells.map(c=>[`${c.row},${c.col}`,c]));
+    const line=value=>String(value||'').match(/^\s*(\d+)\s*\/\s*span\s+([23])\s*$/);
+    const found=[];
+    for(const card of board.querySelectorAll('.unit.boss-unit:not(.dead):not(.objective-neutral)')){
+      const row=line(card.style?.gridRow),col=line(card.style?.gridColumn);
+      if(!row || !col || row[2]!==col[2])continue;
+      const size=Number(row[2]),marked=[];
+      for(let r=0;r<size;r++)for(let c=0;c<size;c++)marked.push(at.get(`${Number(row[1])-1+r},${Number(col[1])-1+c}`));
+      // Every tile must be on the board, hostile and empty: never the player, an ally or an ordinary unit.
+      if(marked.some(c=>!c || !c.el.matches('.enemy-cell,.boss-occupied') || c.team==='self' || c.team==='ally' ||
+        c.el.querySelector('.unit')))continue;
+      found.push({card,marked,size,name:short(textOf(card.querySelector('.unit-name')),70)||onBoardBossLabel(card)});
+    }
+    return found;
+  }
+
+  function markBossTiles(marked,card,name,bossKey,verified){
+    for(const c of marked){
+      c.team='enemy';
+      c.isFinalChampion=true;
+      c.bossGeometryVerified=verified;
+      c.bossCard=card;
+      c.bossName=name;
+      c.bossKey=bossKey;
+      c.text=name;
+    }
   }
 
   function locateFinalChampionFootprint(grid,info){
     if(isClownMode() || !grid?.el)return [];
     const cells=info.filter(c=>c.el?.matches?.('.cell'));
     if(cells.length!==64)return [];
+    const native=nativeBossFootprints(grid.el,cells);
+    if(native.length){
+      for(const b of native)markBossTiles(b.marked,b.card,b.name,
+        `${b.size}x${b.size}:${b.marked[0].row},${b.marked[0].col}`,true);
+      return native.flatMap(b=>b.marked);
+    }
     const sample=validRect(cells[0].el);
     if(!sample)return [];
     const board=grid.el;
@@ -2020,15 +2069,7 @@ title:short(textOf(root),250),cards,
     const topRow=Math.min(...marked.map(c=>c.row));
     const leftCol=Math.min(...marked.map(c=>c.col));
     const bossKey=`${isGeometry?'2x2':'named'}:${topRow},${leftCol}`;
-    for(const c of marked){
-      c.team='enemy';
-      c.isFinalChampion=true;
-      c.bossGeometryVerified=isGeometry;
-      c.bossCard=card;
-      c.bossName=name;
-      c.bossKey=bossKey;
-      c.text=name;
-    }
+    markBossTiles(marked,card,name,bossKey,isGeometry);
     return marked;
   }
 
@@ -2233,7 +2274,7 @@ let selfSource=self?'game-player-marker':null;
 
   function specialBossObjective(grid,text) {
     if(grid?.clearFirst)return null;
-    // Any CURRENT 2x2 boss is an objective even if the game changes its name
+    // Any CURRENT 2x2 or 3x3 boss is an objective even if the game changes its name
     // or encounters it before the final section. Named conventional units
     // retain their v0.1.51 final-section restriction.
     if(!isClownMode() && grid?.self){
@@ -2243,7 +2284,7 @@ let selfSource=self?'game-player-marker':null;
       if(footprint.length){
         const target=[...footprint].sort((a,b)=>dist(grid.self,a)-dist(grid.self,b) || a.i-b.i)[0];
         const name=target.bossName || FINAL_CHAMPION_NAMES.find(n=>
-          lower(target.text).includes(lower(n))) || '2x2 Boss';
+          lower(target.text).includes(lower(n))) || 'Boss';
         return {type:'final-champion',name,active:true,verifiedTarget:true,
           target,footprint,position:{row:target.row,col:target.col}};
       }
@@ -5612,7 +5653,7 @@ openingSettleMs:COMBAT_OPENING_SETTLE_MS,modalSettleMs:MODAL_SETTLE_MS},
       }:null,
       finalChampion:!isClownMode()?{
         name:grid?.enemies.find(normalFinalChampionCell)?.bossName||null,
-        detection:grid?.enemies.find(normalFinalChampionCell)?.bossGeometryVerified?'native-2x2-geometry':
+        detection:grid?.enemies.find(normalFinalChampionCell)?.bossGeometryVerified?'native-geometry':
           grid?.enemies.some(normalFinalChampionCell)?'legacy-named-final':'not-verified',
         verified:!!grid?.enemies?.some(normalFinalChampionCell),
         footprint:grid?.enemies.filter(normalFinalChampionCell).map(c=>({row:c.row,col:c.col,
